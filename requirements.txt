@@ -1,0 +1,8 @@
+Django
+psycopg
+redis
+python-dotenv
+requests
+pandas
+openpyxl
+psycopg

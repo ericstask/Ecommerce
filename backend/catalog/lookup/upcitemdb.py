@@ -1,12 +1,16 @@
+import logging
+
 import requests
 
 from .base import LookupProvider
+
+logger = logging.getLogger(__name__)
 
 
 class UPCItemDBProvider(LookupProvider):
 
     BASE_URL = "https://api.upcitemdb.com/prod/trial/lookup"
-    MAX_BATCH_SIZE = 2
+    MAX_BATCH_SIZE = 2  # Trial API limit; increase when on a paid plan
 
     def _chunks(self, items):
         for i in range(0, len(items), self.MAX_BATCH_SIZE):
@@ -23,8 +27,7 @@ class UPCItemDBProvider(LookupProvider):
         success = False
 
         for batch in self._chunks(upcs):
-
-            print(f"Looking up batch: {batch}")
+            logger.debug("Looking up UPC batch: %s", batch)
 
             result = self._lookup_batch(batch)
 
@@ -42,8 +45,7 @@ class UPCItemDBProvider(LookupProvider):
         }
 
     def _lookup_batch(self, upcs):
-
-        print(f"UPCItemDB lookup ({len(upcs)}): {upcs}")
+        logger.debug("UPCItemDB lookup (%s): %s", len(upcs), upcs)
 
         try:
             response = requests.get(
@@ -59,6 +61,12 @@ class UPCItemDBProvider(LookupProvider):
             )
 
         except requests.RequestException as e:
+            logger.warning(
+                "UPCItemDB request failed for upcs=%s: %s",
+                upcs,
+                e,
+                extra={"provider": "upcitemdb", "upcs": upcs},
+            )
             return {
                 "success": False,
                 "provider": "upcitemdb",
@@ -76,6 +84,11 @@ class UPCItemDBProvider(LookupProvider):
 
 
         if response.status_code == 404:
+            logger.info(
+                "UPCItemDB found no products for upcs=%s",
+                upcs,
+                extra={"provider": "upcitemdb", "upcs": upcs},
+            )
             return {
                 "success": False,
                 "provider": "upcitemdb",
@@ -105,6 +118,12 @@ class UPCItemDBProvider(LookupProvider):
                 "images": item.get("images"),
             })
 
+        logger.debug(
+            "UPCItemDB matched %s products for upcs=%s",
+            len(products),
+            upcs,
+            extra={"provider": "upcitemdb", "upcs": upcs, "match_count": len(products)},
+        )
 
         return {
             "success": True,

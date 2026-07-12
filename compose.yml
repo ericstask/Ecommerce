@@ -14,7 +14,7 @@ services:
 
     volumes:
       - ./backend:/app
-      - ./data:/data
+      - ./backend/data:/data
 
     ports:
       - "8000:8000"

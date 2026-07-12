@@ -1,6 +1,7 @@
 import math
 
 def clean_value(value):
+    """Normalize a pandas cell value to None or a stripped string."""
     if isinstance(value, float) and math.isnan(value):
         return None
 

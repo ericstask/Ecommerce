@@ -1,19 +1,244 @@
+"""
+Match RawCatalogItem rows to canonical Product records via UPC lookup.
+
+Tries each registered lookup provider in order until one returns a match,
+then upserts a Product and links it back to the catalog item. Items without
+a UPC are marked NOT_FOUND; unexpected failures are marked ERROR.
+"""
+import logging
+
+from django.db import transaction
+from django.utils import timezone
+
 from catalog.lookup.registry import LOOKUP_PROVIDERS
+from catalog.models import (
+    EnrichmentStatus,
+    IdentifierType,
+    Product,
+    ProductIdentifier,
+    RawCatalogItem,
+)
+
+logger = logging.getLogger(__name__)
 
 
 class ProductEnrichmentService:
 
     def lookup_by_upc(self, upc):
-
+        # Providers are tried in registry order; first match wins.
         for provider in LOOKUP_PROVIDERS:
-
+            provider_name = provider.__class__.__name__
             result = provider.lookup_upc(upc)
 
-            if result:
+            if result and result.get("success") and result.get("products"):
+                logger.debug(
+                    "UPC %s matched via %s",
+                    upc,
+                    provider_name,
+                    extra={"upc": upc, "provider": provider_name},
+                )
                 return result
 
+            logger.debug(
+                "UPC %s: no match from %s",
+                upc,
+                provider_name,
+                extra={"upc": upc, "provider": provider_name},
+            )
+
+        logger.info(
+            "No lookup providers returned a match for upc=%s",
+            upc,
+            extra={"upc": upc},
+        )
+
         return {
-            "confidence": 0,
+            "success": False,
             "provider": None,
-            "product": None
+            "products": [],
+        }
+
+    @transaction.atomic
+    def enrich_item(self, item):
+        now = timezone.now()
+        upc = item.get_identifier_value(IdentifierType.UPC)
+
+        if not upc:
+            logger.info(
+                "Skipping enrichment for catalog item %s: no UPC identifier",
+                item.id,
+                extra=self._log_context(item),
+            )
+            item.enrichment_status = EnrichmentStatus.NOT_FOUND
+            item.last_enrichment_attempt = now
+            item.save(update_fields=["enrichment_status", "last_enrichment_attempt"])
+            return item
+
+        try:
+            result = self.lookup_by_upc(upc)
+
+            if not result.get("success") or not result.get("products"):
+                logger.info(
+                    "No product match for catalog item %s (upc=%s)",
+                    item.id,
+                    upc,
+                    extra={
+                        **self._log_context(item),
+                        "upc": upc,
+                        "provider": result.get("provider"),
+                    },
+                )
+                item.enrichment_status = EnrichmentStatus.NOT_FOUND
+                item.last_enrichment_attempt = now
+                item.save(update_fields=["enrichment_status", "last_enrichment_attempt"])
+                return item
+
+            product = self._upsert_product(
+                result["products"][0],
+                raw_item=item,
+                source=result.get("provider") or "",
+            )
+
+            item.product = product
+            item.enrichment_status = EnrichmentStatus.MATCHED
+            item.last_enrichment_attempt = now
+            item.save(update_fields=["product", "enrichment_status", "last_enrichment_attempt"])
+            logger.info(
+                "Enriched catalog item %s to product %s (upc=%s, provider=%s)",
+                item.id,
+                product.id,
+                upc,
+                result.get("provider"),
+                extra={
+                    **self._log_context(item),
+                    "upc": upc,
+                    "product_id": product.id,
+                    "provider": result.get("provider"),
+                },
+            )
+            return item
+
+        except Exception:
+            logger.exception(
+                "Enrichment failed for catalog item %s (upc=%s)",
+                item.id,
+                upc,
+                extra={
+                    **self._log_context(item),
+                    "upc": upc,
+                },
+            )
+            item.enrichment_status = EnrichmentStatus.ERROR
+            item.last_enrichment_attempt = now
+            item.save(update_fields=["enrichment_status", "last_enrichment_attempt"])
+            return item
+
+    def enrich_items(self, items):
+        results = {
+            "matched": 0,
+            "not_found": 0,
+            "error": 0,
+        }
+
+        for item in items:
+            self.enrich_item(item)
+            item.refresh_from_db()
+
+            if item.enrichment_status == EnrichmentStatus.MATCHED:
+                results["matched"] += 1
+            elif item.enrichment_status == EnrichmentStatus.NOT_FOUND:
+                results["not_found"] += 1
+            elif item.enrichment_status == EnrichmentStatus.ERROR:
+                results["error"] += 1
+
+        logger.info(
+            "Enrichment batch complete: matched=%s not_found=%s error=%s total=%s",
+            results["matched"],
+            results["not_found"],
+            results["error"],
+            len(items),
+            extra={**results, "total": len(items)},
+        )
+
+        return results
+
+    def _upsert_product(self, product_data, raw_item=None, source=""):
+        upc = product_data.get("upc_code")
+        product = None
+
+        # Deduplicate products by UPC identifier, not by title.
+        if upc:
+            product_identifier = (
+                ProductIdentifier.objects.select_related("product")
+                .filter(identifier_type=IdentifierType.UPC, value=upc)
+                .first()
+            )
+            if product_identifier:
+                product = product_identifier.product
+
+        fields = self._product_fields(product_data, raw_item)
+
+        if not fields.get("title"):
+            if raw_item:
+                fields["title"] = raw_item.raw_title
+            else:
+                raise ValueError("Product title is required")
+
+        if product:
+            for field, value in fields.items():
+                setattr(product, field, value)
+            product.save()
+        else:
+            product = Product.objects.create(**fields)
+
+        self._sync_product_identifiers(product, product_data, raw_item, source)
+        return product
+
+    def _sync_product_identifiers(self, product, product_data, raw_item=None, source=""):
+        identifiers = []
+
+        if product_data.get("upc_code"):
+            identifiers.append(
+                (IdentifierType.UPC, product_data["upc_code"], source),
+            )
+
+        # MPNs come from the manifest import, not the lookup API.
+        if raw_item:
+            for catalog_identifier in raw_item.identifiers.filter(
+                identifier_type=IdentifierType.MPN,
+            ):
+                identifiers.append(
+                    (IdentifierType.MPN, catalog_identifier.value, "import"),
+                )
+
+        for identifier_type, value, identifier_source in identifiers:
+            ProductIdentifier.objects.update_or_create(
+                identifier_type=identifier_type,
+                value=value,
+                defaults={
+                    "product": product,
+                    "source": identifier_source,
+                },
+            )
+
+    def _product_fields(self, product_data, raw_item=None):
+        fields = {
+            "title": product_data.get("title"),
+            "brand": product_data.get("brand"),
+            "model": product_data.get("model"),
+            "category": product_data.get("category"),
+            # Prefer supplier manifest manufacturer; fall back to lookup brand.
+            "manufacturer": (
+                raw_item.manufacturer
+                if raw_item and raw_item.manufacturer
+                else product_data.get("brand")
+            ),
+        }
+
+        return {key: value for key, value in fields.items() if value is not None}
+
+    def _log_context(self, item):
+        return {
+            "catalog_item_id": item.id,
+            "catalog_batch_id": item.catalog_batch_id,
         }

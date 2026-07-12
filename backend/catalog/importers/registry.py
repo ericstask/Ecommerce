@@ -1,3 +1,4 @@
+"""Maps supplier_key → importer class. Add new suppliers here."""
 from .direct_liquidation import DirectLiquidationImporter
 from .liquidation_com import LiquidationComImporter 
 

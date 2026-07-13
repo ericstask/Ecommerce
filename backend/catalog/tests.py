@@ -1,6 +1,7 @@
 from io import StringIO
 import shutil
 import tempfile
+from datetime import datetime, timedelta, timezone as dt_timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -15,22 +16,85 @@ from catalog.fetchers.direct_liquidation import DirectLiquidationCatalogFetcher
 from catalog.importers.direct_liquidation import DirectLiquidationImporter
 from catalog.importers.liquidation_com import LiquidationComImporter
 from catalog.importers.utils import clean_value
+from catalog.lookup.ebay import EbayProvider
 from catalog.lookup.upcitemdb import UPCItemDBProvider
+from catalog.market.ebay_browse import EbayBrowseMarketProvider
+from catalog.market.metrics import (
+    auction_instability_penalty,
+    casual_seller_opportunity,
+    competition_concentration_index,
+    competition_penalty,
+    listing_age_stats,
+    listing_origin_timestamp,
+    listing_stagnation_penalty,
+    listing_turnover_boost,
+    listing_velocity_boost,
+    listing_velocity_stats,
+    legacy_inventory_penalty,
+    fresh_to_legacy_ratio,
+    title_length_stats,
+    title_optimization_boost,
+    title_optimization_bonus_points,
+    listing_image_count,
+    image_satiation_stats,
+    visual_trust_gap_boost,
+    visual_trust_bonus_points,
+    listing_delivery_timestamps,
+    delivery_lead_hours,
+    shipping_window_stats,
+    shipping_window_opportunity_boost,
+    shipping_window_bonus_points,
+    resolve_listing_quantity,
+    listing_depth_stats,
+    liquidation_saturation_penalty,
+    listing_type_stability,
+    power_seller_dominance_penalty,
+    population_std_dev,
+    price_cluster_mean,
+    price_cluster_tightness,
+    price_coefficient_of_variation,
+    price_delta_percent,
+    price_dispersion_penalty,
+    return_category_risk_penalty,
+    return_match_pressure,
+    return_period_days,
+    classify_return_terms,
+    return_policy_percentages,
+    shipping_competitive_edge,
+    shipping_margin_pressure,
+    watch_attention_boost,
+    wholesale_pricing_cushion,
+)
 from catalog.models import (
     CatalogBatch,
     CatalogItemIdentifier,
     EnrichmentStatus,
     IdentifierType,
+    Marketplace,
     Product,
     ProductIdentifier,
+    ProductMarketSnapshot,
     RawCatalogItem,
     SupplierListing,
 )
+from catalog.services.market_snapshot import MarketSnapshotService
 from catalog.manifest_storage import (
     extension_from_url,
     manifest_path_for_listing,
 )
 from catalog.services.download_manifest import ManifestDownloadService
+from catalog.scoring.data_integrity import (
+    assess_identifier_coverage,
+    data_integrity_multiplier,
+)
+from catalog.scoring.item_score import (
+    BASE_SCORE,
+    MAX_OPPORTUNITY_POINTS,
+    margin_points_from_cushion,
+    opportunity_points,
+    score_catalog_item,
+)
+from catalog.services.lot_scoring import LotScoringService
 from catalog.services.enrich_product import ProductEnrichmentService
 from catalog.services.fetch_catalog import CatalogFetchService
 
@@ -267,6 +331,2302 @@ class UPCItemDBProviderTests(SimpleTestCase):
         self.assertEqual(result["products"][2]["title"], "Product C")
 
 
+class EbayProviderTests(SimpleTestCase):
+
+    def setUp(self):
+        self.provider = EbayProvider()
+        self.env = {
+            "EBAY_APP_ID": "test-app-id",
+            "EBAY_CERT_ID": "test-cert-id",
+            "EBAY_ENV": "sandbox",
+        }
+
+    def _mock_response(self, status_code=200, json_data=None):
+        response = MagicMock()
+        response.status_code = status_code
+        response.json.return_value = json_data or {}
+
+        if status_code >= 400 and status_code != 404:
+            response.raise_for_status.side_effect = requests.HTTPError("HTTP error")
+        else:
+            response.raise_for_status.side_effect = None
+
+        return response
+
+    def _mock_token_response(self):
+        return self._mock_response(
+            json_data={
+                "access_token": "test-access-token",
+                "expires_in": 7200,
+            },
+        )
+
+    @patch.dict("os.environ", {}, clear=True)
+    def test_missing_credentials_returns_failure(self):
+        result = self.provider.lookup_upc("810083471860")
+
+        self.assertFalse(result["success"])
+        self.assertEqual(result["provider"], "ebay")
+        self.assertEqual(result["reason"], "MISSING_CREDENTIALS")
+        self.assertEqual(result["products"], [])
+
+    @patch("catalog.lookup.ebay.requests.get")
+    @patch.dict(
+        "os.environ",
+        {
+            "EBAY_USER_ACCESS_TOKEN": "test-user-token",
+            "EBAY_ENV": "sandbox",
+        },
+    )
+    def test_catalog_success_parses_product_summary(self, mock_get):
+        mock_get.return_value = self._mock_response(
+            json_data={
+                "productSummaries": [
+                    {
+                        "title": "Nest 3rd Generation Learning Thermostat",
+                        "brand": "Nest",
+                        "upc": ["0813917020203"],
+                        "mpn": ["T3017US"],
+                        "description": "Smart thermostat",
+                        "image": {"imageUrl": "https://example.com/nest.jpg"},
+                        "additionalImages": [
+                            {"imageUrl": "https://example.com/nest-2.jpg"},
+                        ],
+                        "aspects": [
+                            {
+                                "localizedName": "Model",
+                                "localizedValues": [
+                                    "Nest Learning Thermostat (3rd Generation)",
+                                ],
+                            },
+                        ],
+                    }
+                ],
+            },
+        )
+
+        result = self.provider.lookup_upc("0813917020203")
+
+        self.assertTrue(result["success"])
+        self.assertEqual(result["provider"], "ebay")
+        self.assertEqual(result["products"][0], {
+            "upc_code": "0813917020203",
+            "title": "Nest 3rd Generation Learning Thermostat",
+            "brand": "Nest",
+            "model": "Nest Learning Thermostat (3rd Generation)",
+            "category": None,
+            "description": "Smart thermostat",
+            "images": [
+                "https://example.com/nest.jpg",
+                "https://example.com/nest-2.jpg",
+            ],
+        })
+        mock_get.assert_called_once_with(
+            "https://api.sandbox.ebay.com/commerce/catalog/v1_beta/product_summary/search",
+            params={"gtin": "0813917020203"},
+            headers={
+                "Authorization": "Bearer test-user-token",
+                "Accept": "application/json",
+            },
+            timeout=10,
+        )
+
+    @patch("catalog.lookup.ebay.requests.get")
+    @patch("catalog.lookup.ebay.requests.post")
+    @patch.dict(
+        "os.environ",
+        {
+            "EBAY_USER_ACCESS_TOKEN": "test-user-token",
+            "EBAY_APP_ID": "test-app-id",
+            "EBAY_CERT_ID": "test-cert-id",
+            "EBAY_ENV": "sandbox",
+        },
+    )
+    def test_catalog_not_found_falls_back_to_browse(self, mock_post, mock_get):
+        mock_post.return_value = self._mock_token_response()
+        mock_get.side_effect = [
+            self._mock_response(json_data={"productSummaries": []}),
+            self._mock_response(
+                json_data={
+                    "itemSummaries": [
+                        {
+                            "title": "Browse Listing",
+                            "categories": [{"categoryName": "Electronics"}],
+                        }
+                    ],
+                },
+            ),
+        ]
+
+        result = self.provider.lookup_upc("810083471860")
+
+        self.assertTrue(result["success"])
+        self.assertEqual(result["products"][0]["title"], "Browse Listing")
+        self.assertEqual(mock_get.call_count, 2)
+        self.assertIn("catalog", mock_get.call_args_list[0].args[0])
+        self.assertIn("browse", mock_get.call_args_list[1].args[0])
+
+    @patch("catalog.lookup.ebay.requests.get")
+    @patch("catalog.lookup.ebay.requests.post")
+    @patch.dict(
+        "os.environ",
+        {
+            "EBAY_APP_ID": "test-app-id",
+            "EBAY_CERT_ID": "test-cert-id",
+            "EBAY_ENV": "sandbox",
+        },
+        clear=True,
+    )
+    def test_success_parses_item_summary_into_product_dict(self, mock_post, mock_get):
+        mock_post.return_value = self._mock_token_response()
+        mock_get.return_value = self._mock_response(
+            json_data={
+                "total": 1,
+                "itemSummaries": [
+                    {
+                        "title": "Wyze Cam OG",
+                        "shortDescription": "Security camera",
+                        "image": {"imageUrl": "https://example.com/image.jpg"},
+                        "categories": [
+                            {"categoryId": "1", "categoryName": "Electronics"},
+                            {"categoryId": "2", "categoryName": "Cameras"},
+                        ],
+                    }
+                ],
+            },
+        )
+
+        result = self.provider.lookup_upc("810083471860")
+
+        self.assertTrue(result["success"])
+        self.assertEqual(result["provider"], "ebay")
+        self.assertEqual(len(result["products"]), 1)
+        self.assertEqual(result["products"][0], {
+            "upc_code": "810083471860",
+            "title": "Wyze Cam OG",
+            "brand": None,
+            "model": None,
+            "category": "Cameras",
+            "description": "Security camera",
+            "images": ["https://example.com/image.jpg"],
+        })
+
+        mock_post.assert_called_once()
+        mock_get.assert_called_once_with(
+            "https://api.sandbox.ebay.com/buy/browse/v1/item_summary/search",
+            params={"gtin": "810083471860", "limit": 1},
+            headers={
+                "Authorization": "Bearer test-access-token",
+                "X-EBAY-C-MARKETPLACE-ID": "EBAY_US",
+                "Accept": "application/json",
+            },
+            timeout=10,
+        )
+
+    @patch("catalog.lookup.ebay.requests.get")
+    @patch("catalog.lookup.ebay.requests.post")
+    @patch.dict(
+        "os.environ",
+        {
+            "EBAY_APP_ID": "test-app-id",
+            "EBAY_CERT_ID": "test-cert-id",
+            "EBAY_ENV": "sandbox",
+        },
+        clear=True,
+    )
+    def test_empty_results_returns_not_found(self, mock_post, mock_get):
+        mock_post.return_value = self._mock_token_response()
+        mock_get.return_value = self._mock_response(json_data={"total": 0, "itemSummaries": []})
+
+        result = self.provider.lookup_upc("000000000000")
+
+        self.assertFalse(result["success"])
+        self.assertEqual(result["provider"], "ebay")
+        self.assertEqual(result["reason"], "NOT_FOUND")
+        self.assertEqual(result["products"], [])
+
+    @patch("catalog.lookup.ebay.requests.get")
+    @patch("catalog.lookup.ebay.requests.post")
+    @patch.dict(
+        "os.environ",
+        {
+            "EBAY_APP_ID": "test-app-id",
+            "EBAY_CERT_ID": "test-cert-id",
+            "EBAY_ENV": "sandbox",
+        },
+        clear=True,
+    )
+    def test_request_exception_returns_request_failed(self, mock_post, mock_get):
+        mock_post.return_value = self._mock_token_response()
+        mock_get.side_effect = requests.RequestException("connection timeout")
+
+        result = self.provider.lookup_upc("810083471860")
+
+        self.assertFalse(result["success"])
+        self.assertEqual(result["provider"], "ebay")
+        self.assertEqual(result["reason"], "REQUEST_FAILED")
+        self.assertEqual(result["products"], [])
+
+    @patch("catalog.lookup.ebay.requests.get")
+    @patch("catalog.lookup.ebay.requests.post")
+    @patch.dict(
+        "os.environ",
+        {
+            "EBAY_APP_ID": "test-app-id",
+            "EBAY_CERT_ID": "test-cert-id",
+            "EBAY_ENV": "sandbox",
+        },
+        clear=True,
+    )
+    def test_reuses_cached_access_token(self, mock_post, mock_get):
+        mock_post.return_value = self._mock_token_response()
+        mock_get.return_value = self._mock_response(
+            json_data={
+                "itemSummaries": [{"title": "Product", "categories": []}],
+            },
+        )
+
+        self.provider.lookup_upc("111")
+        self.provider.lookup_upc("222")
+
+        mock_post.assert_called_once()
+        self.assertEqual(mock_get.call_count, 2)
+
+
+class MarketMetricsTests(SimpleTestCase):
+
+    def test_competition_concentration_index(self):
+        self.assertEqual(competition_concentration_index(50, 2), Decimal("25.0000"))
+        self.assertEqual(competition_concentration_index(50, 50), Decimal("1.0000"))
+        self.assertIsNone(competition_concentration_index(0, 0))
+
+    def test_competition_penalty(self):
+        self.assertEqual(competition_penalty(Decimal("1")), Decimal("1.0000"))
+        self.assertEqual(competition_penalty(Decimal("10")), Decimal("0"))
+        self.assertEqual(competition_penalty(Decimal("25")), Decimal("0"))
+        self.assertEqual(competition_penalty(None), None)
+
+    def test_price_delta_percent(self):
+        self.assertEqual(
+            price_delta_percent(Decimal("100"), Decimal("30")),
+            Decimal("70.00"),
+        )
+        self.assertEqual(
+            price_delta_percent(Decimal("100"), Decimal("10")),
+            Decimal("90.00"),
+        )
+        self.assertIsNone(price_delta_percent(None, Decimal("10")))
+        self.assertIsNone(price_delta_percent(Decimal("0"), Decimal("10")))
+
+    def test_wholesale_pricing_cushion(self):
+        wholesale_delta, ebay_delta, cushion = wholesale_pricing_cushion(
+            Decimal("100"),
+            Decimal("10"),
+            Decimal("30"),
+        )
+        self.assertEqual(wholesale_delta, Decimal("90.00"))
+        self.assertEqual(ebay_delta, Decimal("70.00"))
+        self.assertEqual(cushion, Decimal("20.00"))
+
+    def test_watch_attention_boost(self):
+        self.assertEqual(watch_attention_boost(25), Decimal("1.0000"))
+        self.assertEqual(watch_attention_boost(50), Decimal("1.0000"))
+        self.assertEqual(watch_attention_boost(12), Decimal("0.4800"))
+        self.assertEqual(watch_attention_boost(0), Decimal("0"))
+        self.assertIsNone(watch_attention_boost(None))
+
+    def test_shipping_competitive_edge(self):
+        self.assertEqual(shipping_competitive_edge(Decimal("80")), Decimal("0.8000"))
+        self.assertEqual(shipping_competitive_edge(Decimal("0")), Decimal("0"))
+        self.assertIsNone(shipping_competitive_edge(None))
+
+    def test_shipping_margin_pressure(self):
+        self.assertEqual(
+            shipping_margin_pressure(Decimal("15"), Decimal("100")),
+            Decimal("1.0000"),
+        )
+        self.assertEqual(
+            shipping_margin_pressure(Decimal("5"), Decimal("100")),
+            Decimal("0.5000"),
+        )
+        self.assertEqual(
+            shipping_margin_pressure(None, Decimal("60")),
+            Decimal("0.6000"),
+        )
+        self.assertEqual(shipping_margin_pressure(Decimal("15"), Decimal("0")), Decimal("0"))
+
+    def test_listing_type_stability(self):
+        self.assertEqual(listing_type_stability(Decimal("90")), Decimal("0.9000"))
+        self.assertEqual(listing_type_stability(Decimal("0")), Decimal("0"))
+        self.assertIsNone(listing_type_stability(None))
+
+    def test_auction_instability_penalty(self):
+        self.assertEqual(auction_instability_penalty(Decimal("50")), Decimal("1.0000"))
+        self.assertEqual(auction_instability_penalty(Decimal("25")), Decimal("0.5000"))
+        self.assertEqual(auction_instability_penalty(Decimal("0")), Decimal("0"))
+        self.assertIsNone(auction_instability_penalty(None))
+
+    def test_power_seller_dominance_penalty(self):
+        self.assertEqual(power_seller_dominance_penalty(Decimal("80")), Decimal("0.8000"))
+        self.assertEqual(power_seller_dominance_penalty(Decimal("0")), Decimal("0"))
+        self.assertIsNone(power_seller_dominance_penalty(None))
+
+    def test_casual_seller_opportunity(self):
+        self.assertEqual(casual_seller_opportunity(Decimal("70")), Decimal("0.7000"))
+        self.assertEqual(casual_seller_opportunity(Decimal("0")), Decimal("0"))
+        self.assertIsNone(casual_seller_opportunity(None))
+
+    def test_population_std_dev(self):
+        self.assertEqual(
+            population_std_dev([Decimal("10"), Decimal("12"), Decimal("14")]),
+            Decimal("1.63"),
+        )
+        self.assertIsNone(population_std_dev([Decimal("10")]))
+
+    def test_price_coefficient_of_variation(self):
+        self.assertEqual(
+            price_coefficient_of_variation(Decimal("5.00"), Decimal("100.00")),
+            Decimal("5.00"),
+        )
+        self.assertIsNone(price_coefficient_of_variation(None, Decimal("100")))
+
+    def test_price_cluster_tightness_and_dispersion(self):
+        self.assertEqual(price_cluster_tightness(Decimal("3")), Decimal("1.0000"))
+        self.assertEqual(price_cluster_tightness(Decimal("25")), Decimal("0"))
+        self.assertEqual(price_cluster_tightness(Decimal("15")), Decimal("0.5000"))
+        self.assertEqual(price_dispersion_penalty(Decimal("15")), Decimal("0.5000"))
+
+    def test_classify_return_terms(self):
+        self.assertEqual(
+            classify_return_terms(
+                {
+                    "returnsAccepted": True,
+                    "returnShippingCostPayer": "SELLER",
+                    "returnPeriod": {"unit": "DAY", "value": 30},
+                },
+            ),
+            "generous_free",
+        )
+        self.assertEqual(
+            classify_return_terms({"returnsAccepted": False}),
+            "no_returns",
+        )
+        self.assertEqual(
+            classify_return_terms(
+                {
+                    "returnsAccepted": True,
+                    "returnShippingCostPayer": "BUYER",
+                    "returnPeriod": {"unit": "DAY", "value": 60},
+                },
+            ),
+            "returns_not_free",
+        )
+
+    def test_return_policy_percentages(self):
+        generous, no_returns, sampled = return_policy_percentages(
+            ["generous_free", "generous_free", "no_returns", "returns_not_free"],
+        )
+        self.assertEqual(generous, Decimal("50.00"))
+        self.assertEqual(no_returns, Decimal("25.00"))
+        self.assertEqual(sampled, 4)
+
+    def test_return_match_pressure_and_category_risk(self):
+        self.assertEqual(return_match_pressure(Decimal("80")), Decimal("0.8000"))
+        self.assertEqual(return_category_risk_penalty(Decimal("50")), Decimal("1.0000"))
+        self.assertEqual(return_category_risk_penalty(Decimal("25")), Decimal("0.5000"))
+
+    def test_listing_age_stats(self):
+        avg_age, stale_percent, sampled = listing_age_stats(
+            [Decimal("10"), Decimal("70"), Decimal("80"), Decimal("5")],
+        )
+        self.assertEqual(avg_age, Decimal("41.25"))
+        self.assertEqual(stale_percent, Decimal("50.00"))
+        self.assertEqual(sampled, 4)
+
+    def test_listing_origin_timestamp_prefers_origin_date(self):
+        item = {
+            "itemOriginDate": "2026-01-01T12:00:00.000Z",
+            "itemCreationDate": "2026-06-01T12:00:00.000Z",
+        }
+        self.assertEqual(
+            listing_origin_timestamp(item).isoformat(),
+            "2026-01-01T12:00:00+00:00",
+        )
+
+    def test_listing_stagnation_penalty_and_turnover_boost(self):
+        self.assertEqual(listing_stagnation_penalty(Decimal("80")), Decimal("1.0000"))
+        self.assertEqual(listing_stagnation_penalty(Decimal("40")), Decimal("0.5000"))
+        self.assertEqual(listing_stagnation_penalty(Decimal("0")), Decimal("0"))
+        self.assertEqual(listing_turnover_boost(Decimal("10")), Decimal("1.0000"))
+        self.assertEqual(listing_turnover_boost(Decimal("37")), Decimal("0.5000"))
+        self.assertEqual(listing_turnover_boost(Decimal("60")), Decimal("0"))
+        self.assertIsNone(listing_stagnation_penalty(None))
+        self.assertIsNone(listing_turnover_boost(None))
+
+    def test_listing_velocity_stats(self):
+        fresh, recent, legacy, ratio, sampled = listing_velocity_stats(
+            [Decimal("3"), Decimal("10"), Decimal("100"), Decimal("5")],
+        )
+        self.assertEqual(fresh, Decimal("50.00"))
+        self.assertEqual(recent, Decimal("75.00"))
+        self.assertEqual(legacy, Decimal("25.00"))
+        self.assertEqual(ratio, Decimal("2.0000"))
+        self.assertEqual(sampled, 4)
+
+    def test_fresh_to_legacy_ratio_without_legacy(self):
+        self.assertEqual(fresh_to_legacy_ratio(3, 0), Decimal("3.0000"))
+        self.assertIsNone(fresh_to_legacy_ratio(0, 0))
+
+    def test_listing_velocity_boost_and_legacy_penalty(self):
+        self.assertEqual(listing_velocity_boost(Decimal("80")), Decimal("1.0000"))
+        self.assertEqual(listing_velocity_boost(Decimal("40")), Decimal("0.5000"))
+        self.assertEqual(legacy_inventory_penalty(Decimal("90")), Decimal("1.0000"))
+        self.assertEqual(legacy_inventory_penalty(Decimal("45")), Decimal("0.5625"))
+        self.assertIsNone(listing_velocity_boost(None))
+        self.assertIsNone(legacy_inventory_penalty(None))
+
+    def test_title_length_stats(self):
+        avg_length, short_percent, sampled = title_length_stats(
+            [
+                "DeWalt Drill New",
+                "DEWALT 20V MAX Cordless Drill Driver Kit DCD771C2",
+                "Drill",
+            ],
+        )
+        self.assertEqual(avg_length, Decimal("23.33"))
+        self.assertEqual(short_percent, Decimal("66.67"))
+        self.assertEqual(sampled, 3)
+
+    def test_title_optimization_boost_and_bonus_points(self):
+        self.assertEqual(title_optimization_boost(Decimal("35")), Decimal("1.0000"))
+        self.assertEqual(title_optimization_boost(Decimal("55")), Decimal("0.5000"))
+        self.assertEqual(title_optimization_boost(Decimal("75")), Decimal("0"))
+        self.assertEqual(
+            title_optimization_bonus_points(Decimal("1.0000")),
+            Decimal("15.00"),
+        )
+        self.assertEqual(
+            title_optimization_bonus_points(Decimal("0.5000")),
+            Decimal("7.50"),
+        )
+        self.assertIsNone(title_optimization_boost(None))
+
+    def test_listing_image_count(self):
+        self.assertEqual(
+            listing_image_count(
+                {
+                    "image": {"imageUrl": "https://example.com/1.jpg"},
+                    "additionalImages": [
+                        {"imageUrl": "https://example.com/2.jpg"},
+                        {"imageUrl": "https://example.com/3.jpg"},
+                    ],
+                },
+            ),
+            3,
+        )
+        self.assertEqual(
+            listing_image_count({"image": {"imageUrl": "https://example.com/1.jpg"}}),
+            1,
+        )
+        self.assertEqual(listing_image_count({}), 0)
+
+    def test_image_satiation_stats(self):
+        avg_count, single_percent, sampled = image_satiation_stats(
+            [
+                {"image": {"imageUrl": "https://example.com/1.jpg"}},
+                {"image": {"imageUrl": "https://example.com/2.jpg"}},
+                {},
+            ],
+        )
+        self.assertEqual(avg_count, Decimal("0.67"))
+        self.assertEqual(single_percent, Decimal("100.00"))
+        self.assertEqual(sampled, 3)
+
+    def test_visual_trust_gap_boost_and_bonus_points(self):
+        self.assertEqual(visual_trust_gap_boost(Decimal("1.00")), Decimal("1.0000"))
+        self.assertEqual(visual_trust_gap_boost(Decimal("2.75")), Decimal("0.5000"))
+        self.assertEqual(visual_trust_gap_boost(Decimal("5.00")), Decimal("0"))
+        self.assertEqual(
+            visual_trust_bonus_points(Decimal("1.0000")),
+            Decimal("10.00"),
+        )
+        self.assertEqual(
+            visual_trust_bonus_points(Decimal("0.5000")),
+            Decimal("5.00"),
+        )
+        self.assertIsNone(visual_trust_gap_boost(None))
+
+    def test_shipping_window_stats(self):
+        reference_now = datetime(2026, 7, 1, 12, 0, 0, tzinfo=dt_timezone.utc)
+        avg_min_days, fast_percent, slow_percent, sampled = shipping_window_stats(
+            [
+                {
+                    "shippingOptions": [
+                        {
+                            "minEstimatedDeliveryDate": "2026-07-02T12:00:00.000Z",
+                            "maxEstimatedDeliveryDate": "2026-07-04T12:00:00.000Z",
+                        },
+                    ],
+                },
+                {
+                    "shippingOptions": [
+                        {
+                            "minEstimatedDeliveryDate": "2026-07-10T12:00:00.000Z",
+                            "maxEstimatedDeliveryDate": "2026-07-14T12:00:00.000Z",
+                        },
+                    ],
+                },
+                {
+                    "shippingOptions": [
+                        {
+                            "minEstimatedDeliveryDate": "2026-07-04T12:00:00.000Z",
+                            "maxEstimatedDeliveryDate": "2026-07-06T12:00:00.000Z",
+                        },
+                    ],
+                },
+            ],
+            reference_now=reference_now,
+        )
+        self.assertEqual(avg_min_days, Decimal("4.33"))
+        self.assertEqual(fast_percent, Decimal("66.67"))
+        self.assertEqual(slow_percent, Decimal("33.33"))
+        self.assertEqual(sampled, 3)
+
+    def test_shipping_window_opportunity_boost_and_bonus_points(self):
+        self.assertEqual(
+            shipping_window_opportunity_boost(Decimal("80")),
+            Decimal("1.0000"),
+        )
+        self.assertEqual(
+            shipping_window_opportunity_boost(Decimal("40")),
+            Decimal("0.5000"),
+        )
+        self.assertEqual(
+            shipping_window_bonus_points(Decimal("1.0000")),
+            Decimal("12.00"),
+        )
+        self.assertIsNone(shipping_window_opportunity_boost(None))
+
+    def test_resolve_listing_quantity(self):
+        self.assertEqual(
+            resolve_listing_quantity(
+                [{"estimatedAvailableQuantity": 3}],
+            ),
+            3,
+        )
+        self.assertEqual(
+            resolve_listing_quantity(
+                [
+                    {
+                        "availabilityThresholdType": "MORE_THAN",
+                        "availabilityThreshold": 10,
+                    },
+                ],
+            ),
+            11,
+        )
+        self.assertEqual(resolve_listing_quantity([]), 1)
+
+    def test_listing_depth_stats(self):
+        avg_stock, avg_listing, bulk_percent, single_unit_percent, sampled = (
+            listing_depth_stats(
+                [
+                    {
+                        "itemId": "v1|1|0",
+                        "seller": {"username": "seller-a"},
+                    },
+                    {
+                        "itemId": "v1|2|0",
+                        "seller": {"username": "seller-b"},
+                    },
+                    {
+                        "itemId": "v1|3|0",
+                        "seller": {"username": "seller-c"},
+                    },
+                ],
+                {
+                    "v1|1|0": {
+                        "estimatedAvailabilities": [{"estimatedAvailableQuantity": 1}],
+                    },
+                    "v1|2|0": {
+                        "estimatedAvailabilities": [{"estimatedAvailableQuantity": 1}],
+                    },
+                    "v1|3|0": {
+                        "estimatedAvailabilities": [
+                            {
+                                "availabilityThresholdType": "MORE_THAN",
+                                "availabilityThreshold": 10,
+                            },
+                        ],
+                    },
+                },
+            )
+        )
+        self.assertEqual(avg_stock, Decimal("4.33"))
+        self.assertEqual(avg_listing, Decimal("4.33"))
+        self.assertEqual(bulk_percent, Decimal("33.33"))
+        self.assertEqual(single_unit_percent, Decimal("66.67"))
+        self.assertEqual(sampled, 3)
+
+    def test_liquidation_saturation_penalty(self):
+        self.assertEqual(
+            liquidation_saturation_penalty(Decimal("10"), Decimal("40")),
+            Decimal("1.0000"),
+        )
+        self.assertEqual(
+            liquidation_saturation_penalty(Decimal("1"), Decimal("0")),
+            Decimal("0"),
+        )
+        self.assertEqual(
+            liquidation_saturation_penalty(Decimal("5.50"), Decimal("20")),
+            Decimal("0.5000"),
+        )
+        self.assertIsNone(liquidation_saturation_penalty(None, None))
+
+
+class EbayBrowseMarketProviderTests(SimpleTestCase):
+
+    def _mock_response(self, status_code=200, json_data=None):
+        response = MagicMock()
+        response.status_code = status_code
+        response.json.return_value = json_data or {}
+        response.raise_for_status.side_effect = None
+        return response
+
+    def _mock_listing_fetch(self, total_all, total_bin, item_summaries):
+        if total_all <= 1:
+            return [
+                self._mock_response(
+                    json_data={
+                        "total": total_all,
+                        "itemSummaries": item_summaries,
+                    },
+                ),
+                self._mock_response(json_data={"total": total_bin}),
+            ]
+
+        return [
+            self._mock_response(json_data={"total": total_all}),
+            self._mock_response(
+                json_data={
+                    "total": total_all,
+                    "itemSummaries": item_summaries,
+                },
+            ),
+            self._mock_response(json_data={"total": total_bin}),
+        ]
+
+    @patch("catalog.market.ebay_browse.EbayItemDetailsClient.fetch_listing_details")
+    @patch("catalog.market.ebay_browse.EbayCatalogClient.fetch_reference_retail_price")
+    @patch("catalog.ebay.app_auth.requests.post")
+    @patch("catalog.market.ebay_browse.requests.get")
+    @patch.dict(
+        "os.environ",
+        {
+            "EBAY_APP_ID": "test-app-id",
+            "EBAY_CERT_ID": "test-cert-id",
+            "EBAY_ENV": "sandbox",
+        },
+        clear=True,
+    )
+    def test_fetch_listing_metrics_computes_sellers_and_price(
+        self,
+        mock_get,
+        mock_post,
+        mock_catalog_retail,
+        mock_return_terms,
+    ):
+        mock_catalog_retail.return_value = (None, "")
+        mock_return_terms.return_value = {}
+        mock_post.return_value = self._mock_response(
+            json_data={"access_token": "token", "expires_in": 7200},
+        )
+        mock_get.side_effect = self._mock_listing_fetch(
+            4,
+            4,
+            [
+                {
+                    "seller": {"username": "seller-a"},
+                    "price": {"value": "19.99"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+                {
+                    "seller": {"username": "seller-b"},
+                    "price": {"value": "15.50"},
+                    "watchCount": 10,
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+                {
+                    "seller": {"username": "seller-a"},
+                    "price": {"value": "18.00"},
+                    "watchCount": 8,
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+                {
+                    "seller": {"username": "seller-c"},
+                    "price": {"value": "22.00"},
+                    "watchCount": 5,
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+            ],
+        )
+
+        provider = EbayBrowseMarketProvider()
+        result = provider.fetch_listing_metrics("0813917020203")
+
+        self.assertTrue(result["success"])
+        self.assertEqual(result["marketplace"], Marketplace.EBAY)
+        self.assertEqual(result["total_listings_count"], 4)
+        self.assertEqual(result["unique_sellers_count"], 3)
+        self.assertEqual(result["listings_sampled"], 4)
+        self.assertEqual(result["lowest_active_price"], Decimal("15.50"))
+        self.assertEqual(result["top_listings_watch_count"], 23)
+        self.assertEqual(result["watch_listings_sampled"], 3)
+        self.assertIsNone(result["competitor_paid_shipping_percent"])
+        self.assertEqual(result["shipping_listings_sampled"], 0)
+        self.assertEqual(result["fixed_price_listing_percent"], Decimal("100.00"))
+        self.assertEqual(mock_get.call_count, 3)
+
+    @patch("catalog.market.ebay_browse.EbayItemDetailsClient.fetch_listing_details")
+    @patch("catalog.market.ebay_browse.EbayCatalogClient.fetch_reference_retail_price")
+    @patch("catalog.ebay.app_auth.requests.post")
+    @patch("catalog.market.ebay_browse.requests.get")
+    @patch.dict(
+        "os.environ",
+        {
+            "EBAY_APP_ID": "test-app-id",
+            "EBAY_CERT_ID": "test-cert-id",
+            "EBAY_ENV": "sandbox",
+        },
+        clear=True,
+    )
+    def test_fetch_listing_metrics_uses_browse_original_price_fallback(
+        self,
+        mock_get,
+        mock_post,
+        mock_catalog_retail,
+        mock_return_terms,
+    ):
+        mock_catalog_retail.return_value = (None, "")
+        mock_return_terms.return_value = {}
+        mock_post.return_value = self._mock_response(
+            json_data={"access_token": "token", "expires_in": 7200},
+        )
+        mock_get.side_effect = self._mock_listing_fetch(
+            2,
+            2,
+            [
+                {
+                    "seller": {"username": "seller-a"},
+                    "price": {"value": "30.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                    "marketingPrice": {
+                        "originalPrice": {"value": "99.99"},
+                    },
+                },
+                {
+                    "seller": {"username": "seller-b"},
+                    "price": {"value": "35.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                    "marketingPrice": {
+                        "originalPrice": {"value": "120.00"},
+                    },
+                },
+            ],
+        )
+
+        provider = EbayBrowseMarketProvider()
+        result = provider.fetch_listing_metrics("0813917020203")
+
+        self.assertEqual(result["reference_retail_price"], Decimal("120.00"))
+        self.assertEqual(result["reference_retail_source"], "browse_original_price")
+
+    @patch("catalog.market.ebay_browse.EbayItemDetailsClient.fetch_listing_details")
+    @patch("catalog.market.ebay_browse.EbayCatalogClient.fetch_reference_retail_price")
+    @patch("catalog.ebay.app_auth.requests.post")
+    @patch("catalog.market.ebay_browse.requests.get")
+    @patch.dict(
+        "os.environ",
+        {
+            "EBAY_APP_ID": "test-app-id",
+            "EBAY_CERT_ID": "test-cert-id",
+            "EBAY_ENV": "sandbox",
+        },
+        clear=True,
+    )
+    def test_fetch_listing_metrics_prefers_catalog_aspect_msrp(
+        self,
+        mock_get,
+        mock_post,
+        mock_catalog_retail,
+        mock_return_terms,
+    ):
+        mock_catalog_retail.return_value = (Decimal("249.99"), "catalog_aspect")
+        mock_return_terms.return_value = {}
+        mock_post.return_value = self._mock_response(
+            json_data={"access_token": "token", "expires_in": 7200},
+        )
+        mock_get.side_effect = self._mock_listing_fetch(
+            1,
+            1,
+            [
+                {
+                    "seller": {"username": "seller-a"},
+                    "price": {"value": "74.99"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                    "marketingPrice": {
+                        "originalPrice": {"value": "199.99"},
+                    },
+                },
+            ],
+        )
+
+        provider = EbayBrowseMarketProvider()
+        result = provider.fetch_listing_metrics("0813917020203")
+
+        self.assertEqual(result["reference_retail_price"], Decimal("249.99"))
+        self.assertEqual(result["reference_retail_source"], "catalog_aspect")
+
+    @patch("catalog.market.ebay_browse.EbayItemDetailsClient.fetch_listing_details")
+    @patch("catalog.market.ebay_browse.EbayCatalogClient.fetch_reference_retail_price")
+    @patch("catalog.ebay.app_auth.requests.post")
+    @patch("catalog.market.ebay_browse.requests.get")
+    @patch.dict(
+        "os.environ",
+        {
+            "EBAY_APP_ID": "test-app-id",
+            "EBAY_CERT_ID": "test-cert-id",
+            "EBAY_ENV": "sandbox",
+        },
+        clear=True,
+    )
+    def test_fetch_listing_metrics_pools_watch_count_from_top_five(
+        self,
+        mock_get,
+        mock_post,
+        mock_catalog_retail,
+        mock_return_terms,
+    ):
+        mock_catalog_retail.return_value = (None, "")
+        mock_return_terms.return_value = {}
+        mock_post.return_value = self._mock_response(
+            json_data={"access_token": "token", "expires_in": 7200},
+        )
+        mock_get.side_effect = self._mock_listing_fetch(
+            6,
+            6,
+            [
+                {
+                    "seller": {"username": "seller-a"},
+                    "price": {"value": "40.00"},
+                    "watchCount": 100,
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+                {
+                    "seller": {"username": "seller-b"},
+                    "price": {"value": "10.00"},
+                    "watchCount": 15,
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+                {
+                    "seller": {"username": "seller-c"},
+                    "price": {"value": "12.00"},
+                    "watchCount": 12,
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+                {
+                    "seller": {"username": "seller-d"},
+                    "price": {"value": "11.00"},
+                    "watchCount": 8,
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+                {
+                    "seller": {"username": "seller-e"},
+                    "price": {"value": "9.50"},
+                    "watchCount": 5,
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+                {
+                    "seller": {"username": "seller-f"},
+                    "price": {"value": "8.00"},
+                    "watchCount": 30,
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+            ],
+        )
+
+        provider = EbayBrowseMarketProvider()
+        result = provider.fetch_listing_metrics("0813917020203")
+
+        # Top 5 by price: 8.00(30) + 9.50(5) + 10.00(15) + 11.00(8) + 12.00(12) = 70
+        self.assertEqual(result["top_listings_watch_count"], 70)
+        self.assertEqual(result["watch_listings_sampled"], 5)
+
+    @patch("catalog.market.ebay_browse.EbayItemDetailsClient.fetch_listing_details")
+    @patch("catalog.market.ebay_browse.EbayCatalogClient.fetch_reference_retail_price")
+    @patch("catalog.ebay.app_auth.requests.post")
+    @patch("catalog.market.ebay_browse.requests.get")
+    @patch.dict(
+        "os.environ",
+        {
+            "EBAY_APP_ID": "test-app-id",
+            "EBAY_CERT_ID": "test-cert-id",
+            "EBAY_ENV": "sandbox",
+        },
+        clear=True,
+    )
+    def test_fetch_listing_metrics_computes_shipping_friction(
+        self,
+        mock_get,
+        mock_post,
+        mock_catalog_retail,
+        mock_return_terms,
+    ):
+        mock_catalog_retail.return_value = (None, "")
+        mock_return_terms.return_value = {}
+        mock_post.return_value = self._mock_response(
+            json_data={"access_token": "token", "expires_in": 7200},
+        )
+        mock_get.side_effect = self._mock_listing_fetch(
+            5,
+            5,
+            [
+                {
+                    "seller": {"username": "seller-a"},
+                    "price": {"value": "20.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                    "shippingOptions": [
+                        {
+                            "shippingCost": {"value": "0.00"},
+                            "shippingCostType": "FIXED",
+                        },
+                    ],
+                },
+                {
+                    "seller": {"username": "seller-b"},
+                    "price": {"value": "22.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                    "shippingOptions": [
+                        {
+                            "shippingCost": {"value": "12.99"},
+                            "shippingCostType": "FIXED",
+                        },
+                    ],
+                },
+                {
+                    "seller": {"username": "seller-c"},
+                    "price": {"value": "25.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                    "shippingOptions": [
+                        {
+                            "shippingCostType": "CALCULATED",
+                        },
+                    ],
+                },
+                {
+                    "seller": {"username": "seller-d"},
+                    "price": {"value": "30.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                    "shippingOptions": [
+                        {
+                            "shippingCost": {"value": "0.00"},
+                            "shippingCostType": "FIXED",
+                        },
+                    ],
+                },
+                {
+                    "seller": {"username": "seller-e"},
+                    "price": {"value": "35.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                    "shippingOptions": [
+                        {
+                            "shippingCost": {"value": "8.50"},
+                            "shippingCostType": "FIXED",
+                        },
+                    ],
+                },
+            ],
+        )
+
+        provider = EbayBrowseMarketProvider()
+        result = provider.fetch_listing_metrics("0813917020203")
+
+        # Top 5 all classified: 2 free, 3 paid -> 60% paid / 40% free
+        self.assertEqual(result["competitor_paid_shipping_percent"], Decimal("60.00"))
+        self.assertEqual(result["competitor_free_shipping_percent"], Decimal("40.00"))
+        self.assertEqual(result["shipping_listings_sampled"], 5)
+
+    @patch("catalog.market.ebay_browse.EbayItemDetailsClient.fetch_listing_details")
+    @patch("catalog.market.ebay_browse.EbayCatalogClient.fetch_reference_retail_price")
+    @patch("catalog.ebay.app_auth.requests.post")
+    @patch("catalog.market.ebay_browse.requests.get")
+    @patch.dict(
+        "os.environ",
+        {
+            "EBAY_APP_ID": "test-app-id",
+            "EBAY_CERT_ID": "test-cert-id",
+            "EBAY_ENV": "sandbox",
+        },
+        clear=True,
+    )
+    def test_fetch_listing_metrics_computes_listing_type_ratio(
+        self,
+        mock_get,
+        mock_post,
+        mock_catalog_retail,
+        mock_return_terms,
+    ):
+        mock_catalog_retail.return_value = (None, "")
+        mock_return_terms.return_value = {}
+        mock_post.return_value = self._mock_response(
+            json_data={"access_token": "token", "expires_in": 7200},
+        )
+        mock_get.side_effect = self._mock_listing_fetch(
+            10,
+            4,
+            [
+                {
+                    "seller": {"username": "seller-a"},
+                    "price": {"value": "20.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+                {
+                    "seller": {"username": "seller-b"},
+                    "price": {"value": "22.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+                {
+                    "seller": {"username": "seller-c"},
+                    "price": {"value": "25.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+                {
+                    "seller": {"username": "seller-d"},
+                    "price": {"value": "30.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+                {
+                    "seller": {"username": "seller-e"},
+                    "price": {"value": "5.00"},
+                    "buyingOptions": ["AUCTION"],
+                },
+                {
+                    "seller": {"username": "seller-f"},
+                    "price": {"value": "6.00"},
+                    "buyingOptions": ["AUCTION"],
+                },
+            ],
+        )
+
+        provider = EbayBrowseMarketProvider()
+        result = provider.fetch_listing_metrics("0813917020203")
+
+        self.assertEqual(result["total_all_listings_count"], 10)
+        self.assertEqual(result["total_listings_count"], 4)
+        self.assertEqual(result["fixed_price_listing_percent"], Decimal("66.67"))
+        self.assertEqual(result["auction_listing_percent"], Decimal("33.33"))
+        self.assertEqual(result["listing_type_sampled"], 6)
+
+    @patch("catalog.market.ebay_browse.EbayItemDetailsClient.fetch_listing_details")
+    @patch("catalog.market.ebay_browse.EbayCatalogClient.fetch_reference_retail_price")
+    @patch("catalog.ebay.app_auth.requests.post")
+    @patch("catalog.market.ebay_browse.requests.get")
+    @patch.dict(
+        "os.environ",
+        {
+            "EBAY_APP_ID": "test-app-id",
+            "EBAY_CERT_ID": "test-cert-id",
+            "EBAY_ENV": "sandbox",
+        },
+        clear=True,
+    )
+    def test_fetch_listing_metrics_computes_power_seller_dominance(
+        self,
+        mock_get,
+        mock_post,
+        mock_catalog_retail,
+        mock_return_terms,
+    ):
+        mock_catalog_retail.return_value = (None, "")
+        mock_return_terms.return_value = {}
+        mock_post.return_value = self._mock_response(
+            json_data={"access_token": "token", "expires_in": 7200},
+        )
+        mock_get.side_effect = self._mock_listing_fetch(
+            12,
+            10,
+            [
+                {
+                    "seller": {"username": "mega-a", "feedbackScore": 120000},
+                    "price": {"value": "10.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+                {
+                    "seller": {"username": "mega-b", "feedbackScore": 85000},
+                    "price": {"value": "11.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+                {
+                    "seller": {"username": "casual-a", "feedbackScore": 250},
+                    "price": {"value": "12.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+                {
+                    "seller": {"username": "mid-a", "feedbackScore": 5000},
+                    "price": {"value": "13.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+                {
+                    "seller": {"username": "casual-b", "feedbackScore": 80},
+                    "price": {"value": "14.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+                {
+                    "seller": {"username": "mega-c", "feedbackScore": 200000},
+                    "price": {"value": "15.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+                {
+                    "seller": {"username": "mid-b", "feedbackScore": 15000},
+                    "price": {"value": "16.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+                {
+                    "seller": {"username": "casual-c", "feedbackScore": 420},
+                    "price": {"value": "17.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+                {
+                    "seller": {"username": "mid-c", "feedbackScore": 8000},
+                    "price": {"value": "18.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+                {
+                    "seller": {"username": "casual-d", "feedbackScore": 15},
+                    "price": {"value": "19.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+            ],
+        )
+
+        provider = EbayBrowseMarketProvider()
+        result = provider.fetch_listing_metrics("0813917020203")
+
+        # Top 10: 3 power (>50k), 4 casual (<1k), 3 mid
+        self.assertEqual(result["power_seller_listing_percent"], Decimal("30.00"))
+        self.assertEqual(result["casual_seller_listing_percent"], Decimal("40.00"))
+        self.assertEqual(result["power_seller_listings_sampled"], 10)
+
+    @patch("catalog.market.ebay_browse.EbayItemDetailsClient.fetch_listing_details")
+    @patch("catalog.market.ebay_browse.EbayCatalogClient.fetch_reference_retail_price")
+    @patch("catalog.ebay.app_auth.requests.post")
+    @patch("catalog.market.ebay_browse.requests.get")
+    @patch.dict(
+        "os.environ",
+        {
+            "EBAY_APP_ID": "test-app-id",
+            "EBAY_CERT_ID": "test-cert-id",
+            "EBAY_ENV": "sandbox",
+        },
+        clear=True,
+    )
+    def test_fetch_listing_metrics_computes_price_cluster_stats(
+        self,
+        mock_get,
+        mock_post,
+        mock_catalog_retail,
+        mock_return_terms,
+    ):
+        mock_catalog_retail.return_value = (None, "")
+        mock_return_terms.return_value = {}
+        mock_post.return_value = self._mock_response(
+            json_data={"access_token": "token", "expires_in": 7200},
+        )
+        prices = [Decimal("10.00"), Decimal("10.50"), Decimal("11.00"), Decimal("30.00")]
+        mock_get.side_effect = self._mock_listing_fetch(
+            4,
+            4,
+            [
+                {
+                    "seller": {"username": f"seller-{index}", "feedbackScore": 1000},
+                    "price": {"value": str(price)},
+                    "buyingOptions": ["FIXED_PRICE"],
+                }
+                for index, price in enumerate(prices)
+            ],
+        )
+
+        provider = EbayBrowseMarketProvider()
+        result = provider.fetch_listing_metrics("0813917020203")
+
+        self.assertEqual(result["top_listings_price_cluster_sampled"], 4)
+        self.assertEqual(result["top_listings_price_mean"], Decimal("15.38"))
+        self.assertEqual(result["top_listings_price_std_dev"], Decimal("8.45"))
+        self.assertEqual(result["price_coefficient_of_variation"], Decimal("54.94"))
+
+    @patch("catalog.market.ebay_browse.EbayItemDetailsClient.fetch_listing_details")
+    @patch("catalog.market.ebay_browse.EbayCatalogClient.fetch_reference_retail_price")
+    @patch("catalog.ebay.app_auth.requests.post")
+    @patch("catalog.market.ebay_browse.requests.get")
+    @patch.dict(
+        "os.environ",
+        {
+            "EBAY_APP_ID": "test-app-id",
+            "EBAY_CERT_ID": "test-cert-id",
+            "EBAY_ENV": "sandbox",
+        },
+        clear=True,
+    )
+    def test_fetch_listing_metrics_computes_return_policy_stats(
+        self,
+        mock_get,
+        mock_post,
+        mock_catalog_retail,
+        mock_return_terms,
+    ):
+        mock_catalog_retail.return_value = (None, "")
+        mock_return_terms.return_value = {
+            "v1|1|0": {
+                "returnTerms": {
+                    "returnsAccepted": True,
+                    "returnShippingCostPayer": "SELLER",
+                    "returnPeriod": {"unit": "DAY", "value": 30},
+                },
+                "estimatedAvailabilities": [{"estimatedAvailableQuantity": 1}],
+            },
+            "v1|2|0": {
+                "returnTerms": {
+                    "returnsAccepted": True,
+                    "returnShippingCostPayer": "SELLER",
+                    "returnPeriod": {"unit": "MONTH", "value": 2},
+                },
+                "estimatedAvailabilities": [{"estimatedAvailableQuantity": 1}],
+            },
+            "v1|3|0": {
+                "returnTerms": {"returnsAccepted": False},
+                "estimatedAvailabilities": [
+                    {
+                        "availabilityThresholdType": "MORE_THAN",
+                        "availabilityThreshold": 10,
+                    },
+                ],
+            },
+            "v1|4|0": {
+                "returnTerms": {
+                    "returnsAccepted": True,
+                    "returnShippingCostPayer": "BUYER",
+                    "returnPeriod": {"unit": "DAY", "value": 60},
+                },
+                "estimatedAvailabilities": [{"estimatedAvailableQuantity": 150}],
+            },
+        }
+        mock_post.return_value = self._mock_response(
+            json_data={"access_token": "token", "expires_in": 7200},
+        )
+        mock_get.side_effect = self._mock_listing_fetch(
+            4,
+            4,
+            [
+                {
+                    "itemId": "v1|1|0",
+                    "seller": {"username": "seller-a", "feedbackScore": 1000},
+                    "price": {"value": "10.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+                {
+                    "itemId": "v1|2|0",
+                    "seller": {"username": "seller-b", "feedbackScore": 1000},
+                    "price": {"value": "11.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+                {
+                    "itemId": "v1|3|0",
+                    "seller": {"username": "seller-c", "feedbackScore": 1000},
+                    "price": {"value": "12.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+                {
+                    "itemId": "v1|4|0",
+                    "seller": {"username": "seller-d", "feedbackScore": 1000},
+                    "price": {"value": "13.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+            ],
+        )
+
+        provider = EbayBrowseMarketProvider()
+        result = provider.fetch_listing_metrics("0813917020203")
+
+        self.assertEqual(result["generous_free_return_percent"], Decimal("50.00"))
+        self.assertEqual(result["no_returns_percent"], Decimal("25.00"))
+        self.assertEqual(result["return_policy_sampled"], 4)
+
+    @patch("catalog.market.ebay_browse.EbayItemDetailsClient.fetch_listing_details")
+    @patch("catalog.market.ebay_browse.EbayCatalogClient.fetch_reference_retail_price")
+    @patch("catalog.ebay.app_auth.requests.post")
+    @patch("catalog.market.ebay_browse.requests.get")
+    @patch("catalog.market.ebay_browse.timezone.now")
+    @patch.dict(
+        "os.environ",
+        {
+            "EBAY_APP_ID": "test-app-id",
+            "EBAY_CERT_ID": "test-cert-id",
+            "EBAY_ENV": "sandbox",
+        },
+        clear=True,
+    )
+    def test_fetch_listing_metrics_computes_availability_stagnation_stats(
+        self,
+        mock_now,
+        mock_get,
+        mock_post,
+        mock_catalog_retail,
+        mock_return_terms,
+    ):
+        mock_now.return_value = datetime(
+            2026,
+            7,
+            1,
+            12,
+            0,
+            0,
+            tzinfo=dt_timezone.utc,
+        )
+        mock_catalog_retail.return_value = (None, "")
+        mock_return_terms.return_value = {}
+        mock_post.return_value = self._mock_response(
+            json_data={"access_token": "token", "expires_in": 7200},
+        )
+        mock_get.side_effect = self._mock_listing_fetch(
+            4,
+            4,
+            [
+                {
+                    "seller": {"username": "seller-a"},
+                    "price": {"value": "10.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                    "itemOriginDate": "2026-06-20T12:00:00.000Z",
+                },
+                {
+                    "seller": {"username": "seller-b"},
+                    "price": {"value": "11.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                    "itemOriginDate": "2026-04-01T12:00:00.000Z",
+                },
+                {
+                    "seller": {"username": "seller-c"},
+                    "price": {"value": "12.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                    "itemOriginDate": "2026-01-01T12:00:00.000Z",
+                },
+                {
+                    "seller": {"username": "seller-d"},
+                    "price": {"value": "13.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                    "itemOriginDate": "2026-06-28T12:00:00.000Z",
+                },
+            ],
+        )
+
+        provider = EbayBrowseMarketProvider()
+        result = provider.fetch_listing_metrics("0813917020203")
+
+        self.assertEqual(result["availability_listings_sampled"], 4)
+        self.assertEqual(result["avg_listing_age_days"], Decimal("71.50"))
+        self.assertEqual(result["stale_listing_percent"], Decimal("50.00"))
+
+    @patch("catalog.market.ebay_browse.EbayItemDetailsClient.fetch_listing_details")
+    @patch("catalog.market.ebay_browse.EbayCatalogClient.fetch_reference_retail_price")
+    @patch("catalog.ebay.app_auth.requests.post")
+    @patch("catalog.market.ebay_browse.requests.get")
+    @patch("catalog.market.ebay_browse.timezone.now")
+    @patch.dict(
+        "os.environ",
+        {
+            "EBAY_APP_ID": "test-app-id",
+            "EBAY_CERT_ID": "test-cert-id",
+            "EBAY_ENV": "sandbox",
+        },
+        clear=True,
+    )
+    def test_fetch_listing_metrics_computes_listing_velocity_stats(
+        self,
+        mock_now,
+        mock_get,
+        mock_post,
+        mock_catalog_retail,
+        mock_return_terms,
+    ):
+        mock_now.return_value = datetime(
+            2026,
+            7,
+            1,
+            12,
+            0,
+            0,
+            tzinfo=dt_timezone.utc,
+        )
+        mock_catalog_retail.return_value = (None, "")
+        mock_return_terms.return_value = {}
+        mock_post.return_value = self._mock_response(
+            json_data={"access_token": "token", "expires_in": 7200},
+        )
+        mock_get.side_effect = self._mock_listing_fetch(
+            4,
+            4,
+            [
+                {
+                    "seller": {"username": "seller-a"},
+                    "price": {"value": "10.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                    "itemCreationDate": "2026-06-28T12:00:00.000Z",
+                },
+                {
+                    "seller": {"username": "seller-b"},
+                    "price": {"value": "11.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                    "itemCreationDate": "2026-06-21T12:00:00.000Z",
+                },
+                {
+                    "seller": {"username": "seller-c"},
+                    "price": {"value": "12.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                    "itemCreationDate": "2026-03-01T12:00:00.000Z",
+                },
+                {
+                    "seller": {"username": "seller-d"},
+                    "price": {"value": "13.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                    "itemCreationDate": "2026-06-26T12:00:00.000Z",
+                },
+            ],
+        )
+
+        provider = EbayBrowseMarketProvider()
+        result = provider.fetch_listing_metrics("0813917020203")
+
+        self.assertEqual(result["velocity_listings_sampled"], 4)
+        self.assertEqual(result["fresh_listing_percent"], Decimal("50.00"))
+        self.assertEqual(result["recent_listing_percent"], Decimal("75.00"))
+        self.assertEqual(result["legacy_listing_percent"], Decimal("25.00"))
+        self.assertEqual(result["fresh_to_legacy_ratio"], Decimal("2.0000"))
+
+    @patch("catalog.market.ebay_browse.EbayItemDetailsClient.fetch_listing_details")
+    @patch("catalog.market.ebay_browse.EbayCatalogClient.fetch_reference_retail_price")
+    @patch("catalog.ebay.app_auth.requests.post")
+    @patch("catalog.market.ebay_browse.requests.get")
+    @patch.dict(
+        "os.environ",
+        {
+            "EBAY_APP_ID": "test-app-id",
+            "EBAY_CERT_ID": "test-cert-id",
+            "EBAY_ENV": "sandbox",
+        },
+        clear=True,
+    )
+    def test_fetch_listing_metrics_computes_title_optimization_stats(
+        self,
+        mock_get,
+        mock_post,
+        mock_catalog_retail,
+        mock_return_terms,
+    ):
+        mock_catalog_retail.return_value = (None, "")
+        mock_return_terms.return_value = {}
+        mock_post.return_value = self._mock_response(
+            json_data={"access_token": "token", "expires_in": 7200},
+        )
+        mock_get.side_effect = self._mock_listing_fetch(
+            3,
+            3,
+            [
+                {
+                    "seller": {"username": "seller-a"},
+                    "price": {"value": "10.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                    "title": "DeWalt Drill New",
+                },
+                {
+                    "seller": {"username": "seller-b"},
+                    "price": {"value": "11.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                    "title": "DEWALT 20V MAX Cordless Drill Driver Kit DCD771C2 Brand New",
+                },
+                {
+                    "seller": {"username": "seller-c"},
+                    "price": {"value": "12.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                    "title": "Drill",
+                },
+            ],
+        )
+
+        provider = EbayBrowseMarketProvider()
+        result = provider.fetch_listing_metrics("0813917020203")
+
+        self.assertEqual(result["title_optimization_sampled"], 3)
+        self.assertEqual(result["avg_competitor_title_length"], Decimal("26.67"))
+        self.assertEqual(result["short_title_percent"], Decimal("66.67"))
+
+    @patch("catalog.market.ebay_browse.EbayItemDetailsClient.fetch_listing_details")
+    @patch("catalog.market.ebay_browse.EbayCatalogClient.fetch_reference_retail_price")
+    @patch("catalog.ebay.app_auth.requests.post")
+    @patch("catalog.market.ebay_browse.requests.get")
+    @patch.dict(
+        "os.environ",
+        {
+            "EBAY_APP_ID": "test-app-id",
+            "EBAY_CERT_ID": "test-cert-id",
+            "EBAY_ENV": "sandbox",
+        },
+        clear=True,
+    )
+    def test_fetch_listing_metrics_computes_image_satiation_stats(
+        self,
+        mock_get,
+        mock_post,
+        mock_catalog_retail,
+        mock_return_terms,
+    ):
+        mock_catalog_retail.return_value = (None, "")
+        mock_return_terms.return_value = {}
+        mock_post.return_value = self._mock_response(
+            json_data={"access_token": "token", "expires_in": 7200},
+        )
+        mock_get.side_effect = self._mock_listing_fetch(
+            3,
+            3,
+            [
+                {
+                    "seller": {"username": "seller-a"},
+                    "price": {"value": "10.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                    "image": {"imageUrl": "https://example.com/1.jpg"},
+                },
+                {
+                    "seller": {"username": "seller-b"},
+                    "price": {"value": "11.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                    "image": {"imageUrl": "https://example.com/2.jpg"},
+                    "additionalImages": [
+                        {"imageUrl": "https://example.com/3.jpg"},
+                        {"imageUrl": "https://example.com/4.jpg"},
+                    ],
+                },
+                {
+                    "seller": {"username": "seller-c"},
+                    "price": {"value": "12.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+            ],
+        )
+
+        provider = EbayBrowseMarketProvider()
+        result = provider.fetch_listing_metrics("0813917020203")
+
+        self.assertEqual(result["image_satiation_sampled"], 3)
+        self.assertEqual(result["avg_competitor_image_count"], Decimal("1.33"))
+        self.assertEqual(result["single_image_percent"], Decimal("66.67"))
+
+    @patch("catalog.market.ebay_browse.EbayItemDetailsClient.fetch_listing_details")
+    @patch("catalog.market.ebay_browse.EbayCatalogClient.fetch_reference_retail_price")
+    @patch("catalog.ebay.app_auth.requests.post")
+    @patch("catalog.market.ebay_browse.requests.get")
+    @patch("catalog.market.ebay_browse.timezone.now")
+    @patch.dict(
+        "os.environ",
+        {
+            "EBAY_APP_ID": "test-app-id",
+            "EBAY_CERT_ID": "test-cert-id",
+            "EBAY_ENV": "sandbox",
+        },
+        clear=True,
+    )
+    def test_fetch_listing_metrics_computes_shipping_window_stats(
+        self,
+        mock_now,
+        mock_get,
+        mock_post,
+        mock_catalog_retail,
+        mock_return_terms,
+    ):
+        mock_now.return_value = datetime(
+            2026,
+            7,
+            1,
+            12,
+            0,
+            0,
+            tzinfo=dt_timezone.utc,
+        )
+        mock_catalog_retail.return_value = (None, "")
+        mock_return_terms.return_value = {}
+        mock_post.return_value = self._mock_response(
+            json_data={"access_token": "token", "expires_in": 7200},
+        )
+        mock_get.side_effect = self._mock_listing_fetch(
+            3,
+            3,
+            [
+                {
+                    "seller": {"username": "seller-a"},
+                    "price": {"value": "10.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                    "shippingOptions": [
+                        {
+                            "minEstimatedDeliveryDate": "2026-07-02T12:00:00.000Z",
+                            "maxEstimatedDeliveryDate": "2026-07-04T12:00:00.000Z",
+                        },
+                    ],
+                },
+                {
+                    "seller": {"username": "seller-b"},
+                    "price": {"value": "11.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                    "shippingOptions": [
+                        {
+                            "minEstimatedDeliveryDate": "2026-07-10T12:00:00.000Z",
+                            "maxEstimatedDeliveryDate": "2026-07-14T12:00:00.000Z",
+                        },
+                    ],
+                },
+                {
+                    "seller": {"username": "seller-c"},
+                    "price": {"value": "12.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                    "shippingOptions": [
+                        {
+                            "minEstimatedDeliveryDate": "2026-07-04T12:00:00.000Z",
+                            "maxEstimatedDeliveryDate": "2026-07-06T12:00:00.000Z",
+                        },
+                    ],
+                },
+            ],
+        )
+
+        provider = EbayBrowseMarketProvider()
+        result = provider.fetch_listing_metrics("0813917020203")
+
+        self.assertEqual(result["shipping_window_sampled"], 3)
+        self.assertEqual(result["avg_min_delivery_days"], Decimal("4.33"))
+        self.assertEqual(result["fast_handling_percent"], Decimal("66.67"))
+        self.assertEqual(result["slow_shipping_percent"], Decimal("33.33"))
+
+    @patch("catalog.market.ebay_browse.EbayItemDetailsClient.fetch_listing_details")
+    @patch("catalog.market.ebay_browse.EbayCatalogClient.fetch_reference_retail_price")
+    @patch("catalog.ebay.app_auth.requests.post")
+    @patch("catalog.market.ebay_browse.requests.get")
+    @patch.dict(
+        "os.environ",
+        {
+            "EBAY_APP_ID": "test-app-id",
+            "EBAY_CERT_ID": "test-cert-id",
+            "EBAY_ENV": "sandbox",
+        },
+        clear=True,
+    )
+    def test_fetch_listing_metrics_computes_listing_depth_stats(
+        self,
+        mock_get,
+        mock_post,
+        mock_catalog_retail,
+        mock_listing_details,
+    ):
+        mock_catalog_retail.return_value = (None, "")
+        mock_listing_details.return_value = {
+            "v1|1|0": {
+                "returnTerms": None,
+                "estimatedAvailabilities": [{"estimatedAvailableQuantity": 1}],
+            },
+            "v1|2|0": {
+                "returnTerms": None,
+                "estimatedAvailabilities": [{"estimatedAvailableQuantity": 1}],
+            },
+            "v1|3|0": {
+                "returnTerms": None,
+                "estimatedAvailabilities": [
+                    {
+                        "availabilityThresholdType": "MORE_THAN",
+                        "availabilityThreshold": 10,
+                    },
+                ],
+            },
+            "v1|4|0": {
+                "returnTerms": None,
+                "estimatedAvailabilities": [{"estimatedAvailableQuantity": 150}],
+            },
+        }
+        mock_post.return_value = self._mock_response(
+            json_data={"access_token": "token", "expires_in": 7200},
+        )
+        mock_get.side_effect = self._mock_listing_fetch(
+            4,
+            4,
+            [
+                {
+                    "itemId": "v1|1|0",
+                    "seller": {"username": "seller-a"},
+                    "price": {"value": "10.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+                {
+                    "itemId": "v1|2|0",
+                    "seller": {"username": "seller-b"},
+                    "price": {"value": "11.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+                {
+                    "itemId": "v1|3|0",
+                    "seller": {"username": "seller-c"},
+                    "price": {"value": "12.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+                {
+                    "itemId": "v1|4|0",
+                    "seller": {"username": "seller-d"},
+                    "price": {"value": "13.00"},
+                    "buyingOptions": ["FIXED_PRICE"],
+                },
+            ],
+        )
+
+        provider = EbayBrowseMarketProvider()
+        result = provider.fetch_listing_metrics("0813917020203")
+
+        self.assertEqual(result["listing_depth_sampled"], 4)
+        self.assertEqual(result["avg_stock_per_seller"], Decimal("40.75"))
+        self.assertEqual(result["avg_listing_quantity"], Decimal("40.75"))
+        self.assertEqual(result["bulk_listing_percent"], Decimal("50.00"))
+        self.assertEqual(result["single_unit_listing_percent"], Decimal("50.00"))
+
+
+class EbayCatalogClientTests(SimpleTestCase):
+
+    def _mock_response(self, status_code=200, json_data=None):
+        response = MagicMock()
+        response.status_code = status_code
+        response.json.return_value = json_data or {}
+        response.raise_for_status.side_effect = None
+        return response
+
+    @patch("catalog.ebay.catalog_client.requests.get")
+    @patch.dict(
+        "os.environ",
+        {"EBAY_USER_ACCESS_TOKEN": "user-token", "EBAY_ENV": "sandbox"},
+        clear=True,
+    )
+    def test_fetch_reference_retail_price_from_catalog_aspect(self, mock_get):
+        mock_get.side_effect = [
+            self._mock_response(
+                json_data={
+                    "productSummaries": [{"epid": "12345"}],
+                },
+            ),
+            self._mock_response(
+                json_data={
+                    "aspects": [
+                        {
+                            "localizedName": "MSRP",
+                            "localizedValues": ["$249.99"],
+                        },
+                    ],
+                },
+            ),
+        ]
+
+        from catalog.ebay.catalog_client import EbayCatalogClient
+
+        client = EbayCatalogClient("https://api.sandbox.ebay.com")
+        price, source = client.fetch_reference_retail_price("0813917020203")
+
+        self.assertEqual(price, Decimal("249.99"))
+        self.assertEqual(source, "catalog_aspect")
+        self.assertEqual(mock_get.call_count, 2)
+
+    @patch.dict("os.environ", {}, clear=True)
+    def test_fetch_reference_retail_price_without_user_token(self):
+        from catalog.ebay.catalog_client import EbayCatalogClient
+
+        client = EbayCatalogClient("https://api.sandbox.ebay.com")
+        price, source = client.fetch_reference_retail_price("0813917020203")
+
+        self.assertIsNone(price)
+        self.assertEqual(source, "")
+
+
+class MarketSnapshotServiceTests(TestCase):
+
+    def setUp(self):
+        self.product = Product.objects.create(title="Nest Thermostat")
+        ProductIdentifier.objects.create(
+            product=self.product,
+            identifier_type=IdentifierType.UPC,
+            value="0813917020203",
+            source="test",
+        )
+        self.service = MarketSnapshotService()
+
+    @patch.object(EbayBrowseMarketProvider, "fetch_listing_metrics")
+    def test_snapshot_product_persists_marketplace_specific_metrics(self, mock_fetch):
+        mock_fetch.return_value = {
+            "success": True,
+            "marketplace": Marketplace.EBAY,
+            "total_listings_count": 50,
+            "unique_sellers_count": 2,
+            "listings_sampled": 50,
+            "lowest_active_price": Decimal("30.00"),
+            "reference_retail_price": Decimal("100.00"),
+            "reference_retail_source": "catalog_aspect",
+            "top_listings_watch_count": 30,
+            "watch_listings_sampled": 3,
+            "competitor_paid_shipping_percent": Decimal("80.00"),
+            "competitor_free_shipping_percent": Decimal("20.00"),
+            "shipping_listings_sampled": 5,
+            "fixed_price_listing_percent": Decimal("90.00"),
+            "auction_listing_percent": Decimal("10.00"),
+            "listing_type_sampled": 10,
+            "power_seller_listing_percent": Decimal("20.00"),
+            "casual_seller_listing_percent": Decimal("60.00"),
+            "power_seller_listings_sampled": 10,
+            "top_listings_price_std_dev": Decimal("2.50"),
+            "top_listings_price_mean": Decimal("50.00"),
+            "top_listings_price_cluster_sampled": 15,
+            "price_coefficient_of_variation": Decimal("5.00"),
+            "generous_free_return_percent": Decimal("40.00"),
+            "no_returns_percent": Decimal("20.00"),
+            "return_policy_sampled": 10,
+            "avg_listing_age_days": Decimal("20.00"),
+            "stale_listing_percent": Decimal("40.00"),
+            "availability_listings_sampled": 15,
+            "fresh_listing_percent": Decimal("30.00"),
+            "recent_listing_percent": Decimal("80.00"),
+            "legacy_listing_percent": Decimal("90.00"),
+            "fresh_to_legacy_ratio": Decimal("0.3333"),
+            "velocity_listings_sampled": 20,
+            "avg_competitor_title_length": Decimal("35.00"),
+            "short_title_percent": Decimal("80.00"),
+            "title_optimization_sampled": 10,
+            "avg_competitor_image_count": Decimal("1.20"),
+            "single_image_percent": Decimal("90.00"),
+            "image_satiation_sampled": 10,
+            "avg_min_delivery_days": Decimal("8.50"),
+            "fast_handling_percent": Decimal("10.00"),
+            "slow_shipping_percent": Decimal("90.00"),
+            "shipping_window_sampled": 10,
+            "avg_stock_per_seller": Decimal("40.00"),
+            "avg_listing_quantity": Decimal("40.00"),
+            "bulk_listing_percent": Decimal("50.00"),
+            "single_unit_listing_percent": Decimal("20.00"),
+            "listing_depth_sampled": 10,
+            "filters_hash": "abc123",
+        }
+
+        snapshot = self.service.snapshot_product(self.product, marketplace=Marketplace.EBAY)
+
+        self.assertEqual(ProductMarketSnapshot.objects.count(), 1)
+        self.assertEqual(snapshot.marketplace, Marketplace.EBAY)
+        self.assertEqual(snapshot.total_listings_count, 50)
+        self.assertEqual(snapshot.unique_sellers_count, 2)
+        self.assertEqual(snapshot.competition_concentration_index, Decimal("25.0000"))
+        self.assertEqual(snapshot.lowest_active_price, Decimal("30.00"))
+        self.assertEqual(snapshot.reference_retail_price, Decimal("100.00"))
+        self.assertEqual(snapshot.reference_retail_source, "catalog_aspect")
+        self.assertEqual(snapshot.ebay_price_delta_percent, Decimal("70.00"))
+        self.assertEqual(snapshot.top_listings_watch_count, 30)
+        self.assertEqual(snapshot.watch_listings_sampled, 3)
+        self.assertEqual(snapshot.watch_attention_boost, Decimal("1.0000"))
+        self.assertEqual(snapshot.competitor_paid_shipping_percent, Decimal("80.00"))
+        self.assertEqual(snapshot.competitor_free_shipping_percent, Decimal("20.00"))
+        self.assertEqual(snapshot.shipping_listings_sampled, 5)
+        self.assertEqual(snapshot.shipping_competitive_edge, Decimal("0.8000"))
+        self.assertEqual(snapshot.fixed_price_listing_percent, Decimal("90.00"))
+        self.assertEqual(snapshot.auction_listing_percent, Decimal("10.00"))
+        self.assertEqual(snapshot.listing_type_sampled, 10)
+        self.assertEqual(snapshot.listing_type_stability, Decimal("0.9000"))
+        self.assertEqual(snapshot.auction_instability_penalty, Decimal("0.2000"))
+        self.assertEqual(snapshot.power_seller_listing_percent, Decimal("20.00"))
+        self.assertEqual(snapshot.casual_seller_listing_percent, Decimal("60.00"))
+        self.assertEqual(snapshot.power_seller_listings_sampled, 10)
+        self.assertEqual(snapshot.power_seller_dominance_penalty, Decimal("0.2000"))
+        self.assertEqual(snapshot.casual_seller_opportunity, Decimal("0.6000"))
+        self.assertEqual(snapshot.top_listings_price_std_dev, Decimal("2.50"))
+        self.assertEqual(snapshot.top_listings_price_mean, Decimal("50.00"))
+        self.assertEqual(snapshot.top_listings_price_cluster_sampled, 15)
+        self.assertEqual(snapshot.price_coefficient_of_variation, Decimal("5.00"))
+        self.assertEqual(snapshot.price_cluster_tightness, Decimal("1.0000"))
+        self.assertEqual(snapshot.price_dispersion_penalty, Decimal("0"))
+        self.assertEqual(snapshot.generous_free_return_percent, Decimal("40.00"))
+        self.assertEqual(snapshot.no_returns_percent, Decimal("20.00"))
+        self.assertEqual(snapshot.return_policy_sampled, 10)
+        self.assertEqual(snapshot.return_match_pressure, Decimal("0.4000"))
+        self.assertEqual(snapshot.return_category_risk_penalty, Decimal("0.4000"))
+        self.assertEqual(snapshot.avg_listing_age_days, Decimal("20.00"))
+        self.assertEqual(snapshot.stale_listing_percent, Decimal("40.00"))
+        self.assertEqual(snapshot.availability_listings_sampled, 15)
+        self.assertEqual(snapshot.listing_stagnation_penalty, Decimal("0.5000"))
+        self.assertEqual(snapshot.listing_turnover_boost, Decimal("0.8696"))
+        self.assertEqual(snapshot.fresh_listing_percent, Decimal("30.00"))
+        self.assertEqual(snapshot.recent_listing_percent, Decimal("80.00"))
+        self.assertEqual(snapshot.legacy_listing_percent, Decimal("90.00"))
+        self.assertEqual(snapshot.fresh_to_legacy_ratio, Decimal("0.3333"))
+        self.assertEqual(snapshot.velocity_listings_sampled, 20)
+        self.assertEqual(snapshot.listing_velocity_boost, Decimal("1.0000"))
+        self.assertEqual(snapshot.legacy_inventory_penalty, Decimal("1.0000"))
+        self.assertEqual(snapshot.avg_competitor_title_length, Decimal("35.00"))
+        self.assertEqual(snapshot.short_title_percent, Decimal("80.00"))
+        self.assertEqual(snapshot.title_optimization_sampled, 10)
+        self.assertEqual(snapshot.title_optimization_boost, Decimal("1.0000"))
+        self.assertEqual(snapshot.avg_competitor_image_count, Decimal("1.20"))
+        self.assertEqual(snapshot.single_image_percent, Decimal("90.00"))
+        self.assertEqual(snapshot.image_satiation_sampled, 10)
+        self.assertEqual(snapshot.visual_trust_gap_boost, Decimal("1.0000"))
+        self.assertEqual(snapshot.avg_min_delivery_days, Decimal("8.50"))
+        self.assertEqual(snapshot.fast_handling_percent, Decimal("10.00"))
+        self.assertEqual(snapshot.slow_shipping_percent, Decimal("90.00"))
+        self.assertEqual(snapshot.shipping_window_sampled, 10)
+        self.assertEqual(snapshot.shipping_window_opportunity_boost, Decimal("1.0000"))
+        self.assertEqual(snapshot.avg_stock_per_seller, Decimal("40.00"))
+        self.assertEqual(snapshot.avg_listing_quantity, Decimal("40.00"))
+        self.assertEqual(snapshot.bulk_listing_percent, Decimal("50.00"))
+        self.assertEqual(snapshot.single_unit_listing_percent, Decimal("20.00"))
+        self.assertEqual(snapshot.listing_depth_sampled, 10)
+        self.assertEqual(snapshot.liquidation_saturation_penalty, Decimal("1.0000"))
+
+    @patch.object(EbayBrowseMarketProvider, "fetch_listing_metrics")
+    def test_snapshot_product_returns_none_when_fetch_fails(self, mock_fetch):
+        mock_fetch.return_value = {
+            "success": False,
+            "marketplace": Marketplace.EBAY,
+            "reason": "REQUEST_FAILED",
+        }
+
+        snapshot = self.service.snapshot_product(self.product)
+
+        self.assertIsNone(snapshot)
+        self.assertEqual(ProductMarketSnapshot.objects.count(), 0)
+
+
+class DataIntegrityTests(TestCase):
+
+    def setUp(self):
+        self.product = Product.objects.create(
+            title="Test Product",
+            brand="Acme",
+            manufacturer="Acme Corp",
+            model="X100",
+        )
+        ProductIdentifier.objects.create(
+            product=self.product,
+            identifier_type=IdentifierType.UPC,
+            value="012345678905",
+            source="test",
+        )
+        ProductIdentifier.objects.create(
+            product=self.product,
+            identifier_type=IdentifierType.MPN,
+            value="X100-MPN",
+            source="import",
+        )
+
+    def test_data_integrity_multiplier_max_when_fully_mapped(self):
+        batch = CatalogBatch.objects.create(
+            source_distributor="Test Supplier",
+            source_file="test.csv",
+        )
+        raw_item = RawCatalogItem.objects.create(
+            catalog_batch=batch,
+            raw_title="Manifest Title",
+        )
+        CatalogItemIdentifier.objects.create(
+            catalog_item=raw_item,
+            identifier_type=IdentifierType.UPC,
+            value="012345678905",
+        )
+
+        self.assertEqual(
+            data_integrity_multiplier(self.product, raw_item=raw_item),
+            Decimal("1.15"),
+        )
+
+    def test_data_integrity_multiplier_minimum_without_identifiers(self):
+        sparse_product = Product.objects.create(title="Sparse Product")
+
+        self.assertEqual(
+            data_integrity_multiplier(sparse_product),
+            Decimal("0.80"),
+        )
+
+    def test_assess_identifier_coverage_uses_manifest_mpn_fallback(self):
+        batch = CatalogBatch.objects.create(
+            source_distributor="Test Supplier",
+            source_file="test.csv",
+        )
+        raw_item = RawCatalogItem.objects.create(
+            catalog_batch=batch,
+            raw_title="Manifest Title",
+        )
+        CatalogItemIdentifier.objects.create(
+            catalog_item=raw_item,
+            identifier_type=IdentifierType.MPN,
+            value="MANIFEST-MPN",
+        )
+
+        product = Product.objects.create(title="Brand Only", brand="Acme")
+        coverage = assess_identifier_coverage(product, raw_item=raw_item)
+
+        self.assertFalse(coverage["gtin"])
+        self.assertTrue(coverage["mpn"])
+        self.assertTrue(coverage["brand"])
+
+
+class ItemScoreTests(SimpleTestCase):
+
+    def _snapshot(self, **overrides):
+        defaults = {
+            "id": 1,
+            "watch_attention_boost": None,
+            "shipping_competitive_edge": None,
+            "casual_seller_opportunity": None,
+            "listing_type_stability": None,
+            "listing_turnover_boost": None,
+            "listing_velocity_boost": None,
+            "price_cluster_tightness": None,
+            "title_optimization_boost": None,
+            "visual_trust_gap_boost": None,
+            "shipping_window_opportunity_boost": None,
+            "competition_concentration_index": Decimal("25"),
+            "auction_instability_penalty": None,
+            "power_seller_dominance_penalty": None,
+            "listing_stagnation_penalty": None,
+            "legacy_inventory_penalty": None,
+            "liquidation_saturation_penalty": None,
+            "return_category_risk_penalty": None,
+            "return_match_pressure": None,
+            "price_dispersion_penalty": None,
+            "reference_retail_price": Decimal("100"),
+            "lowest_active_price": Decimal("30"),
+            "competitor_free_shipping_percent": Decimal("20"),
+        }
+        defaults.update(overrides)
+        return type("Snapshot", (), defaults)()
+
+    def test_margin_points_from_cushion_tiers(self):
+        self.assertEqual(margin_points_from_cushion(Decimal("35")), Decimal("20"))
+        self.assertEqual(margin_points_from_cushion(Decimal("20")), Decimal("10"))
+        self.assertEqual(margin_points_from_cushion(Decimal("5")), Decimal("0"))
+        self.assertEqual(margin_points_from_cushion(Decimal("-10")), Decimal("-10"))
+        self.assertEqual(margin_points_from_cushion(Decimal("-20")), Decimal("-25"))
+
+    def test_opportunity_points_caps_at_max(self):
+        snapshot = self._snapshot(
+            watch_attention_boost=Decimal("1"),
+            shipping_competitive_edge=Decimal("1"),
+            casual_seller_opportunity=Decimal("1"),
+            listing_type_stability=Decimal("1"),
+            listing_turnover_boost=Decimal("1"),
+            listing_velocity_boost=Decimal("1"),
+            price_cluster_tightness=Decimal("1"),
+            title_optimization_boost=Decimal("1"),
+            visual_trust_gap_boost=Decimal("1"),
+            shipping_window_opportunity_boost=Decimal("1"),
+        )
+
+        self.assertEqual(opportunity_points(snapshot), MAX_OPPORTUNITY_POINTS)
+
+    def test_score_catalog_item_applies_integrity_multiplier(self):
+        product = type("Product", (), {"id": 10, "data_integrity_multiplier": Decimal("0.85")})()
+        catalog_item = type(
+            "CatalogItem",
+            (),
+            {
+                "id": 5,
+                "product": product,
+                "supplier_unit_cost": Decimal("25"),
+                "weight_lbs": None,
+            },
+        )()
+        snapshot = self._snapshot(competitor_free_shipping_percent=None)
+
+        result = score_catalog_item(catalog_item, snapshot)
+
+        self.assertEqual(result["raw_score"], BASE_SCORE)
+        self.assertEqual(result["adjusted_score"], Decimal("42.50"))
+        self.assertEqual(result["data_integrity_multiplier"], Decimal("0.85"))
+
+    def test_score_catalog_item_penalizes_fragmented_market(self):
+        product = type("Product", (), {"id": 10, "data_integrity_multiplier": Decimal("1")})()
+        catalog_item = type(
+            "CatalogItem",
+            (),
+            {
+                "id": 5,
+                "product": product,
+                "supplier_unit_cost": Decimal("40"),
+                "weight_lbs": None,
+            },
+        )()
+        consolidated = score_catalog_item(
+            catalog_item,
+            self._snapshot(competition_concentration_index=Decimal("25")),
+        )
+        fragmented = score_catalog_item(
+            catalog_item,
+            self._snapshot(competition_concentration_index=Decimal("1")),
+        )
+
+        self.assertLess(fragmented["raw_score"], consolidated["raw_score"])
+
+
+class LotScoringServiceTests(TestCase):
+
+    def setUp(self):
+        self.batch = CatalogBatch.objects.create(
+            source_distributor="Test Supplier",
+            source_file="test.csv",
+        )
+        self.product_a = Product.objects.create(
+            title="Product A",
+            data_integrity_multiplier=Decimal("1.00"),
+        )
+        self.product_b = Product.objects.create(
+            title="Product B",
+            data_integrity_multiplier=Decimal("1.00"),
+        )
+        self.item_a = RawCatalogItem.objects.create(
+            catalog_batch=self.batch,
+            product=self.product_a,
+            raw_title="Item A",
+            enrichment_status=EnrichmentStatus.MATCHED,
+            supplier_unit_cost=Decimal("40"),
+            quantity=2,
+        )
+        self.item_b = RawCatalogItem.objects.create(
+            catalog_batch=self.batch,
+            product=self.product_b,
+            raw_title="Item B",
+            enrichment_status=EnrichmentStatus.MATCHED,
+            supplier_unit_cost=Decimal("40"),
+            quantity=1,
+        )
+        self.snapshot_a = ProductMarketSnapshot.objects.create(
+            product=self.product_a,
+            marketplace=Marketplace.EBAY,
+            fetched_at=timezone.now(),
+            competition_concentration_index=Decimal("25"),
+            reference_retail_price=Decimal("100"),
+            lowest_active_price=Decimal("30"),
+        )
+        self.snapshot_b = ProductMarketSnapshot.objects.create(
+            product=self.product_b,
+            marketplace=Marketplace.EBAY,
+            fetched_at=timezone.now(),
+            competition_concentration_index=Decimal("25"),
+            reference_retail_price=Decimal("100"),
+            lowest_active_price=Decimal("30"),
+        )
+        self.service = LotScoringService()
+
+    def test_score_item_returns_not_scorable_without_snapshot(self):
+        product = Product.objects.create(title="No Snapshot")
+        item = RawCatalogItem.objects.create(
+            catalog_batch=self.batch,
+            product=product,
+            raw_title="Unsnapshotted",
+            enrichment_status=EnrichmentStatus.MATCHED,
+        )
+
+        result = self.service.score_item(item)
+
+        self.assertFalse(result["scorable"])
+        self.assertEqual(result["reason"], "NO_MARKET_SNAPSHOT")
+
+    def test_score_item_uses_latest_snapshot(self):
+        self.snapshot_a.fetched_at = timezone.now() - timedelta(hours=1)
+        self.snapshot_a.save(update_fields=["fetched_at"])
+        newer_snapshot = ProductMarketSnapshot.objects.create(
+            product=self.product_a,
+            marketplace=Marketplace.EBAY,
+            fetched_at=timezone.now(),
+            competition_concentration_index=Decimal("1"),
+            reference_retail_price=Decimal("100"),
+            lowest_active_price=Decimal("30"),
+        )
+
+        result = self.service.score_item(self.item_a)
+
+        self.assertTrue(result["scorable"])
+        self.assertEqual(result["snapshot_id"], newer_snapshot.id)
+
+    def test_score_item_fetches_snapshot_when_requested(self):
+        product = Product.objects.create(title="Fetch Me")
+        item = RawCatalogItem.objects.create(
+            catalog_batch=self.batch,
+            product=product,
+            raw_title="Fetch",
+            enrichment_status=EnrichmentStatus.MATCHED,
+        )
+        snapshot = ProductMarketSnapshot(
+            product=product,
+            marketplace=Marketplace.EBAY,
+            fetched_at=timezone.now(),
+            competition_concentration_index=Decimal("25"),
+            reference_retail_price=Decimal("100"),
+            lowest_active_price=Decimal("30"),
+        )
+        mock_snapshot_service = MagicMock(spec=MarketSnapshotService)
+        mock_snapshot_service.snapshot_product.return_value = snapshot
+
+        service = LotScoringService(snapshot_service=mock_snapshot_service)
+        result = service.score_item(item, fetch_snapshot=True)
+
+        self.assertTrue(result["scorable"])
+        mock_snapshot_service.snapshot_product.assert_called_once_with(
+            product,
+            marketplace=Marketplace.EBAY,
+        )
+
+    def test_score_batch_quantity_weighted_lot_score(self):
+        with patch(
+            "catalog.services.lot_scoring.score_catalog_item",
+            side_effect=[
+                {"adjusted_score": Decimal("80"), "raw_score": Decimal("80")},
+                {"adjusted_score": Decimal("60"), "raw_score": Decimal("60")},
+            ],
+        ):
+            result = self.service.score_batch(self.batch)
+
+        self.assertEqual(result["scorable_items"], 2)
+        self.assertEqual(result["skipped_items"], 0)
+        self.assertEqual(result["lot_score"], Decimal("73.33"))
+
+    def test_score_batch_skips_unmatched_items(self):
+        RawCatalogItem.objects.create(
+            catalog_batch=self.batch,
+            raw_title="Pending",
+            enrichment_status=EnrichmentStatus.PENDING,
+        )
+
+        result = self.service.score_batch(self.batch)
+
+        self.assertEqual(result["total_items"], 3)
+        self.assertEqual(result["scorable_items"], 2)
+        self.assertEqual(result["skipped_items"], 1)
+
+    def test_score_lot_command_prints_summary(self):
+        out = StringIO()
+        call_command(
+            "score_lot",
+            "--batch-id",
+            str(self.batch.id),
+            stdout=out,
+        )
+
+        output = out.getvalue()
+        self.assertIn(f"Batch ID: {self.batch.id}", output)
+        self.assertIn("Lot score:", output)
+        self.assertIn("Scorable items: 2 / 2", output)
+
+
 class ProductEnrichmentServiceTests(TestCase):
 
     def setUp(self):
@@ -327,6 +2687,7 @@ class ProductEnrichmentServiceTests(TestCase):
             product.get_identifier_value(IdentifierType.UPC),
             "012345678905",
         )
+        self.assertEqual(product.data_integrity_multiplier, Decimal("1.15"))
         self.assertIsNotNone(result.last_enrichment_attempt)
 
     def test_enrich_item_marks_not_found_without_upc(self):

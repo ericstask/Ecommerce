@@ -16,6 +16,10 @@ class IdentifierType(models.TextChoices):
     SUPPLIER_SKU = "SUPPLIER_SKU", "Supplier SKU"
 
 
+class Marketplace(models.TextChoices):
+    EBAY = "ebay", "eBay"
+
+
 class CatalogBatch(models.Model):
     """
     One manifest import run. Optionally linked to the SupplierListing
@@ -110,6 +114,12 @@ class Product(models.Model):
     title = models.TextField()
     category = models.CharField(max_length=255, null=True, blank=True)
     clean_title = models.TextField(null=True, blank=True)
+    data_integrity_multiplier = models.DecimalField(
+        max_digits=4,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     def get_identifier_value(self, identifier_type):
@@ -156,6 +166,353 @@ class ProductIdentifier(models.Model):
 
     def __str__(self):
         return f"{self.identifier_type}: {self.value}"
+
+
+class ProductMarketSnapshot(models.Model):
+    """
+    Point-in-time active listing metrics for a product on a marketplace.
+
+    Metrics are marketplace-specific (eBay today; Amazon, etc. later). Multiple
+    snapshots per product are expected over time and across marketplaces.
+    """
+    product = models.ForeignKey(
+        Product,
+        on_delete=models.CASCADE,
+        related_name="market_snapshots",
+    )
+    marketplace = models.CharField(max_length=20, choices=Marketplace.choices)
+    fetched_at = models.DateTimeField()
+    total_listings_count = models.PositiveIntegerField(default=0)
+    unique_sellers_count = models.PositiveIntegerField(default=0)
+    listings_sampled = models.PositiveIntegerField(default=0)
+    competition_concentration_index = models.DecimalField(
+        max_digits=10,
+        decimal_places=4,
+        null=True,
+        blank=True,
+    )
+    lowest_active_price = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    reference_retail_price = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    reference_retail_source = models.CharField(max_length=50, blank=True)
+    ebay_price_delta_percent = models.DecimalField(
+        max_digits=7,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    top_listings_watch_count = models.PositiveIntegerField(null=True, blank=True)
+    watch_listings_sampled = models.PositiveSmallIntegerField(default=0)
+    watch_attention_boost = models.DecimalField(
+        max_digits=5,
+        decimal_places=4,
+        null=True,
+        blank=True,
+    )
+    competitor_paid_shipping_percent = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    competitor_free_shipping_percent = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    shipping_listings_sampled = models.PositiveSmallIntegerField(default=0)
+    shipping_competitive_edge = models.DecimalField(
+        max_digits=5,
+        decimal_places=4,
+        null=True,
+        blank=True,
+    )
+    fixed_price_listing_percent = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    auction_listing_percent = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    listing_type_sampled = models.PositiveSmallIntegerField(default=0)
+    listing_type_stability = models.DecimalField(
+        max_digits=5,
+        decimal_places=4,
+        null=True,
+        blank=True,
+    )
+    auction_instability_penalty = models.DecimalField(
+        max_digits=5,
+        decimal_places=4,
+        null=True,
+        blank=True,
+    )
+    power_seller_listing_percent = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    casual_seller_listing_percent = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    power_seller_listings_sampled = models.PositiveSmallIntegerField(default=0)
+    power_seller_dominance_penalty = models.DecimalField(
+        max_digits=5,
+        decimal_places=4,
+        null=True,
+        blank=True,
+    )
+    casual_seller_opportunity = models.DecimalField(
+        max_digits=5,
+        decimal_places=4,
+        null=True,
+        blank=True,
+    )
+    top_listings_price_std_dev = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    top_listings_price_mean = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    top_listings_price_cluster_sampled = models.PositiveSmallIntegerField(default=0)
+    price_coefficient_of_variation = models.DecimalField(
+        max_digits=7,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    price_cluster_tightness = models.DecimalField(
+        max_digits=5,
+        decimal_places=4,
+        null=True,
+        blank=True,
+    )
+    price_dispersion_penalty = models.DecimalField(
+        max_digits=5,
+        decimal_places=4,
+        null=True,
+        blank=True,
+    )
+    generous_free_return_percent = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    no_returns_percent = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    return_policy_sampled = models.PositiveSmallIntegerField(default=0)
+    return_match_pressure = models.DecimalField(
+        max_digits=5,
+        decimal_places=4,
+        null=True,
+        blank=True,
+    )
+    return_category_risk_penalty = models.DecimalField(
+        max_digits=5,
+        decimal_places=4,
+        null=True,
+        blank=True,
+    )
+    avg_listing_age_days = models.DecimalField(
+        max_digits=8,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    stale_listing_percent = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    availability_listings_sampled = models.PositiveSmallIntegerField(default=0)
+    listing_stagnation_penalty = models.DecimalField(
+        max_digits=5,
+        decimal_places=4,
+        null=True,
+        blank=True,
+    )
+    listing_turnover_boost = models.DecimalField(
+        max_digits=5,
+        decimal_places=4,
+        null=True,
+        blank=True,
+    )
+    fresh_listing_percent = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    recent_listing_percent = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    legacy_listing_percent = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    fresh_to_legacy_ratio = models.DecimalField(
+        max_digits=10,
+        decimal_places=4,
+        null=True,
+        blank=True,
+    )
+    velocity_listings_sampled = models.PositiveSmallIntegerField(default=0)
+    listing_velocity_boost = models.DecimalField(
+        max_digits=5,
+        decimal_places=4,
+        null=True,
+        blank=True,
+    )
+    legacy_inventory_penalty = models.DecimalField(
+        max_digits=5,
+        decimal_places=4,
+        null=True,
+        blank=True,
+    )
+    avg_competitor_title_length = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    short_title_percent = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    title_optimization_sampled = models.PositiveSmallIntegerField(default=0)
+    title_optimization_boost = models.DecimalField(
+        max_digits=5,
+        decimal_places=4,
+        null=True,
+        blank=True,
+    )
+    avg_competitor_image_count = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    single_image_percent = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    image_satiation_sampled = models.PositiveSmallIntegerField(default=0)
+    visual_trust_gap_boost = models.DecimalField(
+        max_digits=5,
+        decimal_places=4,
+        null=True,
+        blank=True,
+    )
+    avg_min_delivery_days = models.DecimalField(
+        max_digits=6,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    fast_handling_percent = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    slow_shipping_percent = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    shipping_window_sampled = models.PositiveSmallIntegerField(default=0)
+    shipping_window_opportunity_boost = models.DecimalField(
+        max_digits=5,
+        decimal_places=4,
+        null=True,
+        blank=True,
+    )
+    avg_stock_per_seller = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    avg_listing_quantity = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    bulk_listing_percent = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    single_unit_listing_percent = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    listing_depth_sampled = models.PositiveSmallIntegerField(default=0)
+    liquidation_saturation_penalty = models.DecimalField(
+        max_digits=5,
+        decimal_places=4,
+        null=True,
+        blank=True,
+    )
+    filters_hash = models.CharField(max_length=64, blank=True)
+
+    class Meta:
+        ordering = ["-fetched_at"]
+        indexes = [
+            models.Index(fields=["product", "marketplace", "-fetched_at"]),
+        ]
+
+    def __str__(self):
+        return (
+            f"{self.marketplace}:{self.product_id} "
+            f"cci={self.competition_concentration_index} "
+            f"@{self.fetched_at:%Y-%m-%d}"
+        )
 
 
 class RawCatalogItem(models.Model):

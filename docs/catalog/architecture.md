@@ -39,6 +39,25 @@ Typical end-to-end workflow:
 
 Steps 2–4 can be chained: `download_manifest --import` downloads and immediately imports each file.
 
+## Scoring
+
+After enrichment, items and lots are evaluated on demand from the latest `ProductMarketSnapshot` per product plus manifest fields (`supplier_unit_cost`, `weight_lbs`, `quantity`). Composite scores are **not** persisted on snapshots — they are computed at evaluation time. See [scoring metrics](scoring-metrics.md) for metric definitions and the composite formula.
+
+```bash
+# Score a batch using cached snapshots
+python manage.py score_lot --batch-id <id>
+
+# Fetch missing eBay snapshots before scoring
+python manage.py score_lot --batch-id <id> --fetch-missing-snapshots
+
+# Include per-line breakdown
+python manage.py score_lot --batch-id <id> --show-items
+```
+
+**Service:** `catalog/services/lot_scoring.py` (`LotScoringService`)
+
+**Formula:** `catalog/scoring/item_score.py` — combines base score, opportunity boosts, margin cushion, penalties, and `Product.data_integrity_multiplier`; lot score is quantity-weighted average of item `adjusted_score` values.
+
 ## Data model
 
 ```mermaid
@@ -193,4 +212,6 @@ Providers are tried in registry order; the first match wins.
 | Provider | Status | Notes |
 |---|---|---|
 | UPCItemDB | Active | Trial API; batches of 2 UPCs per request |
-| eBay | Stub | Placeholder; not yet implemented |
+| eBay | Active (Catalog + Browse) | Catalog API when `EBAY_USER_ACCESS_TOKEN` is set; Browse API fallback |
+
+eBay requires `EBAY_APP_ID` and `EBAY_CERT_ID` for Browse API, or `EBAY_USER_ACCESS_TOKEN` for Catalog API (Browse is used as fallback when both are set). Set `EBAY_ENV=production` for live data (defaults to `sandbox`). See [eBay compliance guide](../ebay/compliance.md) for usage rules and policy links.

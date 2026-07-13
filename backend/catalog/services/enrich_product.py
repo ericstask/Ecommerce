@@ -18,6 +18,7 @@ from catalog.models import (
     ProductIdentifier,
     RawCatalogItem,
 )
+from catalog.scoring.data_integrity import data_integrity_multiplier
 
 logger = logging.getLogger(__name__)
 
@@ -192,6 +193,11 @@ class ProductEnrichmentService:
             product = Product.objects.create(**fields)
 
         self._sync_product_identifiers(product, product_data, raw_item, source)
+        product.data_integrity_multiplier = data_integrity_multiplier(
+            product,
+            raw_item=raw_item,
+        )
+        product.save(update_fields=["data_integrity_multiplier"])
         return product
 
     def _sync_product_identifiers(self, product, product_data, raw_item=None, source=""):

@@ -18,6 +18,7 @@ from catalog.models import (
     ProductIdentifier,
     RawCatalogItem,
 )
+from catalog.presentation import serialize_catalog_item
 from catalog.scoring.data_integrity import data_integrity_multiplier
 
 logger = logging.getLogger(__name__)
@@ -71,8 +72,15 @@ class ProductEnrichmentService:
                 extra=self._log_context(item),
             )
             item.enrichment_status = EnrichmentStatus.NOT_FOUND
+            item.enrichment_error = None
             item.last_enrichment_attempt = now
-            item.save(update_fields=["enrichment_status", "last_enrichment_attempt"])
+            item.save(
+                update_fields=[
+                    "enrichment_status",
+                    "enrichment_error",
+                    "last_enrichment_attempt",
+                ],
+            )
             return item
 
         try:
@@ -90,8 +98,15 @@ class ProductEnrichmentService:
                     },
                 )
                 item.enrichment_status = EnrichmentStatus.NOT_FOUND
+                item.enrichment_error = None
                 item.last_enrichment_attempt = now
-                item.save(update_fields=["enrichment_status", "last_enrichment_attempt"])
+                item.save(
+                    update_fields=[
+                        "enrichment_status",
+                        "enrichment_error",
+                        "last_enrichment_attempt",
+                    ],
+                )
                 return item
 
             product = self._upsert_product(
@@ -102,8 +117,16 @@ class ProductEnrichmentService:
 
             item.product = product
             item.enrichment_status = EnrichmentStatus.MATCHED
+            item.enrichment_error = None
             item.last_enrichment_attempt = now
-            item.save(update_fields=["product", "enrichment_status", "last_enrichment_attempt"])
+            item.save(
+                update_fields=[
+                    "product",
+                    "enrichment_status",
+                    "enrichment_error",
+                    "last_enrichment_attempt",
+                ],
+            )
             logger.info(
                 "Enriched catalog item %s to product %s (upc=%s, provider=%s)",
                 item.id,
@@ -119,7 +142,7 @@ class ProductEnrichmentService:
             )
             return item
 
-        except Exception:
+        except Exception as exc:
             logger.exception(
                 "Enrichment failed for catalog item %s (upc=%s)",
                 item.id,
@@ -130,8 +153,15 @@ class ProductEnrichmentService:
                 },
             )
             item.enrichment_status = EnrichmentStatus.ERROR
+            item.enrichment_error = self._format_enrichment_error(exc)
             item.last_enrichment_attempt = now
-            item.save(update_fields=["enrichment_status", "last_enrichment_attempt"])
+            item.save(
+                update_fields=[
+                    "enrichment_status",
+                    "enrichment_error",
+                    "last_enrichment_attempt",
+                ],
+            )
             return item
 
     def enrich_items(self, items):
@@ -139,6 +169,48 @@ class ProductEnrichmentService:
             "matched": 0,
             "not_found": 0,
             "error": 0,
+            "skipped": 0,
+            "items": [],
+        }
+
+        for item in items:
+            if item.enrichment_status == EnrichmentStatus.MATCHED:
+                results["skipped"] += 1
+                results["items"].append(serialize_catalog_item(item))
+                continue
+
+            self.enrich_item(item)
+            item.refresh_from_db()
+
+            if item.enrichment_status == EnrichmentStatus.MATCHED:
+                results["matched"] += 1
+            elif item.enrichment_status == EnrichmentStatus.NOT_FOUND:
+                results["not_found"] += 1
+            elif item.enrichment_status == EnrichmentStatus.ERROR:
+                results["error"] += 1
+
+            results["items"].append(serialize_catalog_item(item))
+
+        logger.info(
+            "Enrichment batch complete: matched=%s not_found=%s error=%s skipped=%s total=%s",
+            results["matched"],
+            results["not_found"],
+            results["error"],
+            results["skipped"],
+            len(items),
+            extra={**results, "total": len(items)},
+        )
+
+        return results
+
+    def enrich_items_force(self, items):
+        """Re-run enrichment for explicit item selection, including matched rows."""
+        results = {
+            "matched": 0,
+            "not_found": 0,
+            "error": 0,
+            "skipped": 0,
+            "items": [],
         }
 
         for item in items:
@@ -152,8 +224,10 @@ class ProductEnrichmentService:
             elif item.enrichment_status == EnrichmentStatus.ERROR:
                 results["error"] += 1
 
+            results["items"].append(serialize_catalog_item(item))
+
         logger.info(
-            "Enrichment batch complete: matched=%s not_found=%s error=%s total=%s",
+            "Forced enrichment complete: matched=%s not_found=%s error=%s total=%s",
             results["matched"],
             results["not_found"],
             results["error"],
@@ -248,3 +322,7 @@ class ProductEnrichmentService:
             "catalog_item_id": item.id,
             "catalog_batch_id": item.catalog_batch_id,
         }
+
+    def _format_enrichment_error(self, exc):
+        message = str(exc).strip() or repr(exc)
+        return f"{exc.__class__.__name__}: {message}"

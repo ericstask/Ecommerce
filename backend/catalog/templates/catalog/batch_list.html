@@ -1,0 +1,146 @@
+{% extends "catalog/base.html" %}
+{% load catalog_extras %}
+
+{% block title %}Catalog Batches{% endblock %}
+
+{% block content %}
+<div class="d-flex align-items-center justify-content-between mb-4">
+  <div>
+    <h1 class="h3 mb-1">Catalog Batches</h1>
+    <p class="text-muted mb-0">Imported supplier manifests and enrichment progress.</p>
+  </div>
+</div>
+
+{% if batches %}
+<div class="card shadow-sm">
+  <div class="table-responsive">
+    <table class="table table-hover align-middle mb-0">
+      <thead class="table-light">
+        <tr>
+          <th scope="col">ID</th>
+          <th scope="col">Supplier</th>
+          <th scope="col">Manifest</th>
+          <th scope="col">Imported</th>
+          <th scope="col" class="text-end">Items</th>
+          <th scope="col" style="min-width: 220px;">Enriched</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for batch in batches %}
+        <tr
+          class="clickable-row"
+          data-href="{% url 'catalog:batch_detail' batch.pk %}"
+          role="link"
+          tabindex="0"
+          aria-label="View batch {{ batch.id }}"
+        >
+          <td class="text-muted">#{{ batch.id }}</td>
+          <td>
+            <div class="fw-semibold">{{ batch.source_distributor }}</div>
+            {% if batch.supplier_listing %}
+            <div class="small text-muted">
+              {{ batch.supplier_listing.supplier_key }}:{{ batch.supplier_listing.external_id }}
+            </div>
+            {% endif %}
+          </td>
+          <td>
+            <span class="font-monospace small">{{ batch.source_file|basename }}</span>
+          </td>
+          <td>
+            <time datetime="{{ batch.ingested_at|date:'c' }}">
+              {{ batch.ingested_at|date:"M j, Y g:i A" }}
+            </time>
+          </td>
+          <td class="text-end">
+            <span class="badge text-bg-secondary">{{ batch.item_count }}</span>
+          </td>
+          <td>
+            <div class="d-flex align-items-center gap-2">
+              {% if batch.item_count %}
+                {% widthratio batch.enriched_count batch.item_count 100 as enrichment_pct %}
+                <div class="progress enrichment-progress flex-grow-1" style="height: 1.25rem;" role="progressbar"
+                     aria-valuenow="{{ batch.enriched_count }}"
+                     aria-valuemin="0"
+                     aria-valuemax="{{ batch.item_count }}"
+                     aria-label="Enrichment progress for batch {{ batch.id }}">
+                  <div
+                    class="progress-bar {% if enrichment_pct == 100 %}bg-success{% elif enrichment_pct > 0 %}bg-primary{% else %}bg-secondary{% endif %}"
+                    style="width: {{ enrichment_pct }}%;"
+                  >
+                    {% if enrichment_pct >= 15 %}{{ enrichment_pct }}%{% endif %}
+                  </div>
+                </div>
+              {% else %}
+                <div class="progress enrichment-progress flex-grow-1" style="height: 1.25rem;">
+                  <div class="progress-bar bg-secondary" style="width: 0%;"></div>
+                </div>
+              {% endif %}
+              <span class="small text-nowrap text-muted">
+                {{ batch.enriched_count }} / {{ batch.item_count }}
+              </span>
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+{% if is_paginated %}
+<nav class="mt-3" aria-label="Batch pagination">
+  <ul class="pagination justify-content-center mb-0">
+    {% if page_obj.has_previous %}
+    <li class="page-item">
+      <a class="page-link" href="?page={{ page_obj.previous_page_number }}">Previous</a>
+    </li>
+    {% else %}
+    <li class="page-item disabled"><span class="page-link">Previous</span></li>
+    {% endif %}
+
+    <li class="page-item disabled">
+      <span class="page-link">Page {{ page_obj.number }} of {{ page_obj.paginator.num_pages }}</span>
+    </li>
+
+    {% if page_obj.has_next %}
+    <li class="page-item">
+      <a class="page-link" href="?page={{ page_obj.next_page_number }}">Next</a>
+    </li>
+    {% else %}
+    <li class="page-item disabled"><span class="page-link">Next</span></li>
+    {% endif %}
+  </ul>
+</nav>
+{% endif %}
+
+{% else %}
+<div class="card shadow-sm">
+  <div class="card-body text-center py-5">
+    <h2 class="h5 mb-2">No catalog batches yet</h2>
+    <p class="text-muted mb-0">
+      Import a supplier manifest with
+      <code>python manage.py import_manifest</code>
+      to see batches here.
+    </p>
+  </div>
+</div>
+{% endif %}
+{% endblock %}
+
+{% block extra_js %}
+<script>
+  document.querySelectorAll("tr.clickable-row").forEach((row) => {
+    const navigate = () => {
+      window.location.href = row.dataset.href;
+    };
+
+    row.addEventListener("click", navigate);
+    row.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        navigate();
+      }
+    });
+  });
+</script>
+{% endblock %}

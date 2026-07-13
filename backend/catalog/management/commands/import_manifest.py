@@ -3,6 +3,7 @@ from pathlib import Path
 
 from django.core.management.base import BaseCommand, CommandError
 
+from catalog.batch_listing import resolve_supplier_listing_for_batch
 from catalog.manifest_storage import calculate_file_hash
 from catalog.models import (
     CatalogBatch,
@@ -75,12 +76,18 @@ class Command(BaseCommand):
             extra={"supplier": supplier, "file": file},
         )
 
-        batch = CatalogBatch.objects.create(
+        file_hash = calculate_file_hash(file)
+        batch = CatalogBatch(
             supplier_listing=supplier_listing,
             source_distributor=config["name"],
             source_file=file,
-            file_hash=calculate_file_hash(file),
+            file_hash=file_hash,
         )
+        if supplier_listing is None:
+            supplier_listing = resolve_supplier_listing_for_batch(batch)
+            batch.supplier_listing = supplier_listing
+
+        batch.save()
 
         importer = config["importer"]()
 

@@ -556,6 +556,7 @@ class RawCatalogItem(models.Model):
         db_index=True,
     )
     last_enrichment_attempt = models.DateTimeField(null=True, blank=True)
+    enrichment_error = models.TextField(null=True, blank=True)
     ingested_at = models.DateTimeField(auto_now_add=True)
     raw_data = models.JSONField(null=True, blank=True)
 

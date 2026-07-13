@@ -10,12 +10,18 @@ from decimal import Decimal
 from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.test import SimpleTestCase, TestCase
+from django.urls import reverse
 from django.utils import timezone
 
 from catalog.fetchers.direct_liquidation import DirectLiquidationCatalogFetcher
 from catalog.importers.direct_liquidation import DirectLiquidationImporter
 from catalog.importers.liquidation_com import LiquidationComImporter
 from catalog.importers.utils import clean_value
+from catalog.batch_listing import (
+    link_supplier_listing_for_batch,
+    resolve_supplier_listing_for_batch,
+)
+from catalog.listing_summary import supplier_listing_summary
 from catalog.lookup.ebay import EbayProvider
 from catalog.lookup.upcitemdb import UPCItemDBProvider
 from catalog.market.ebay_browse import EbayBrowseMarketProvider
@@ -2868,6 +2874,7 @@ class ProductEnrichmentServiceTests(TestCase):
         result.refresh_from_db()
         self.assertEqual(result.enrichment_status, EnrichmentStatus.ERROR)
         self.assertIsNone(result.product)
+        self.assertEqual(result.enrichment_error, "ValueError: bad product data")
         self.assertTrue(
             any("Enrichment failed" in message for message in logs.output),
         )
@@ -2884,9 +2891,33 @@ class ProductEnrichmentServiceTests(TestCase):
         result.refresh_from_db()
         self.assertEqual(result.enrichment_status, EnrichmentStatus.ERROR)
         self.assertIsNone(result.product)
+        self.assertEqual(result.enrichment_error, "RuntimeError: lookup failed")
         self.assertTrue(
             any("Enrichment failed" in message for message in logs.output),
         )
+
+    def test_enrich_item_clears_error_after_successful_retry(self):
+        self.item.enrichment_status = EnrichmentStatus.ERROR
+        self.item.enrichment_error = "RuntimeError: lookup failed"
+        self.item.save(update_fields=["enrichment_status", "enrichment_error"])
+
+        lookup_result = {
+            "success": True,
+            "provider": "upcitemdb",
+            "products": [
+                {
+                    "upc_code": "012345678905",
+                    "title": "Lookup Title",
+                }
+            ],
+        }
+
+        with patch.object(self.service, "lookup_by_upc", return_value=lookup_result):
+            result = self.service.enrich_item(self.item)
+
+        result.refresh_from_db()
+        self.assertEqual(result.enrichment_status, EnrichmentStatus.MATCHED)
+        self.assertIsNone(result.enrichment_error)
 
     def test_enrich_items_returns_summary_counts(self):
         missing_upc_item = RawCatalogItem.objects.create(
@@ -2910,9 +2941,20 @@ class ProductEnrichmentServiceTests(TestCase):
         self.assertEqual(results["matched"], 1)
         self.assertEqual(results["not_found"], 1)
         self.assertEqual(results["error"], 0)
+        self.assertEqual(results["skipped"], 0)
+        self.assertEqual(len(results["items"]), 2)
 
+    def test_enrich_items_skips_already_matched(self):
+        self.item.enrichment_status = EnrichmentStatus.MATCHED
+        self.item.save(update_fields=["enrichment_status"])
 
-class CommandIntegrationTests(TestCase):
+        with patch.object(self.service, "lookup_by_upc") as mock_lookup:
+            results = self.service.enrich_items([self.item])
+
+        mock_lookup.assert_not_called()
+        self.assertEqual(results["skipped"], 1)
+        self.assertEqual(results["matched"], 0)
+
 
     @classmethod
     def setUpClass(cls):
@@ -3317,3 +3359,349 @@ class DownloadManifestCommandTests(TestCase):
             "/data/manifests/direct_liquidation/888618.xlsx",
             listing_id=5,
         )
+
+
+class CatalogBatchListViewTests(TestCase):
+
+    def test_batch_list_renders_empty_state(self):
+        response = self.client.get(reverse("catalog:batch_list"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "No catalog batches yet")
+
+    def test_batch_list_shows_supplier_counts_and_enrichment(self):
+        batch = CatalogBatch.objects.create(
+            source_distributor="Direct Liquidation",
+            source_file="/data/manifests/direct_liquidation/direct_liquidation_0001.xlsx",
+        )
+        RawCatalogItem.objects.create(
+            catalog_batch=batch,
+            raw_title="Matched item",
+            enrichment_status=EnrichmentStatus.MATCHED,
+        )
+        RawCatalogItem.objects.create(
+            catalog_batch=batch,
+            raw_title="Pending item",
+            enrichment_status=EnrichmentStatus.PENDING,
+        )
+
+        response = self.client.get(reverse("catalog:batch_list"))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Direct Liquidation")
+        self.assertContains(response, "direct_liquidation_0001.xlsx")
+        self.assertContains(response, "1 / 2")
+        self.assertNotContains(response, "No catalog batches yet")
+        self.assertContains(response, reverse("catalog:batch_detail", args=[batch.id]))
+
+
+class CatalogBatchDetailViewTests(TestCase):
+
+    def setUp(self):
+        self.batch = CatalogBatch.objects.create(
+            source_distributor="Direct Liquidation",
+            source_file="/data/manifests/direct_liquidation/direct_liquidation_0001.xlsx",
+        )
+        self.product = Product.objects.create(title="Wyze Cam OG")
+        self.matched_item = RawCatalogItem.objects.create(
+            catalog_batch=self.batch,
+            product=self.product,
+            raw_title="Wyze Cam OG",
+            manufacturer="Wyze",
+            quantity=2,
+            enrichment_status=EnrichmentStatus.MATCHED,
+        )
+        self.pending_item = RawCatalogItem.objects.create(
+            catalog_batch=self.batch,
+            raw_title="Pending Camera",
+            enrichment_status=EnrichmentStatus.PENDING,
+        )
+        self.not_found_item = RawCatalogItem.objects.create(
+            catalog_batch=self.batch,
+            raw_title="Missing Product",
+            enrichment_status=EnrichmentStatus.NOT_FOUND,
+        )
+        CatalogItemIdentifier.objects.create(
+            catalog_item=self.matched_item,
+            identifier_type=IdentifierType.UPC,
+            value="810083471860",
+        )
+
+    def test_batch_detail_shows_summary_and_items(self):
+        url = reverse("catalog:batch_detail", args=[self.batch.id])
+        response = self.client.get(url)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Direct Liquidation")
+        self.assertContains(response, "direct_liquidation_0001.xlsx")
+        self.assertContains(response, "Total items")
+        self.assertContains(response, "Matched")
+        self.assertContains(response, "Pending")
+        self.assertContains(response, "Not found")
+        self.assertContains(response, "Wyze Cam OG")
+        self.assertContains(response, "Pending Camera")
+        self.assertContains(response, "Missing Product")
+        self.assertContains(response, "810083471860")
+        self.assertContains(response, "batch-enrich-config")
+        self.assertContains(response, "select-all-items")
+        self.assertContains(response, "item-select")
+        self.assertContains(response, "Enrich all pending")
+        self.assertContains(response, "View JSON")
+
+    def test_batch_detail_returns_404_for_missing_batch(self):
+        response = self.client.get(reverse("catalog:batch_detail", args=[99999]))
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_batch_detail_shows_supplier_listing_summary(self):
+        listing = SupplierListing.objects.create(
+            supplier_key="direct_liquidation",
+            external_id="944887",
+            title="Truckload 15 Pallets - 190 Pcs - LED & LCD",
+            asking_price=Decimal("4750.00"),
+            units=190,
+            condition="Damaged / Missing Parts",
+            package_count=15,
+            package_type="Pallet",
+            listing_url="https://www.directliquidation.com/p/944887/",
+            last_fetched_at=timezone.now(),
+            raw_data={
+                "statistic": {
+                    "US": {
+                        "bid": {
+                            "total": {
+                                "max": {"price": 2400, "qty": 1},
+                            },
+                        },
+                    },
+                },
+            },
+        )
+        self.batch.supplier_listing = listing
+        self.batch.save(update_fields=["supplier_listing"])
+
+        response = self.client.get(reverse("catalog:batch_detail", args=[self.batch.id]))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Supplier listing")
+        self.assertContains(response, "Ask price")
+        self.assertContains(response, "$4750.00")
+        self.assertContains(response, "Highest offer")
+        self.assertContains(response, "$2400.00")
+        self.assertContains(response, "15 Pallets")
+        self.assertContains(response, "Damaged / Missing Parts")
+        self.assertContains(response, "View on supplier site")
+
+    def test_batch_detail_hides_listing_summary_without_supplier_listing(self):
+        response = self.client.get(reverse("catalog:batch_detail", args=[self.batch.id]))
+
+        self.assertNotContains(response, "Supplier listing")
+        self.assertNotContains(response, "Highest offer")
+
+
+class SupplierListingSummaryTests(SimpleTestCase):
+
+    def test_direct_liquidation_extracts_highest_offer_from_raw_data(self):
+        listing = SupplierListing(
+            supplier_key="direct_liquidation",
+            external_id="944887",
+            title="Sample lot",
+            asking_price=Decimal("4750.00"),
+            condition="Damaged / Missing Parts",
+            package_count=15,
+            package_type="Pallet",
+            last_fetched_at=timezone.now(),
+            raw_data={
+                "statistic": {
+                    "US": {
+                        "bid": {
+                            "total": {
+                                "max": {"price": 2400, "qty": 1},
+                            },
+                        },
+                    },
+                },
+            },
+        )
+
+        summary = supplier_listing_summary(listing)
+
+        self.assertEqual(summary["asking_price"], Decimal("4750.00"))
+        self.assertEqual(summary["highest_offer"], Decimal("2400"))
+        self.assertEqual(summary["lot_size"], "15 Pallets")
+        self.assertEqual(summary["condition"], "Damaged / Missing Parts")
+
+    def test_direct_liquidation_omits_highest_offer_when_missing(self):
+        listing = SupplierListing(
+            supplier_key="direct_liquidation",
+            external_id="888618",
+            title="Sample lot",
+            asking_price=Decimal("86.32"),
+            package_count=1,
+            package_type="Pallet",
+            last_fetched_at=timezone.now(),
+            raw_data={"statistic": {"US": {"bid": {"total": {"max": {"price": None}}}}}},
+        )
+
+        summary = supplier_listing_summary(listing)
+
+        self.assertIsNone(summary["highest_offer"])
+
+    def test_supplier_listing_summary_returns_none_without_listing(self):
+        self.assertIsNone(supplier_listing_summary(None))
+
+
+class BatchListingResolutionTests(TestCase):
+
+    def setUp(self):
+        self.listing = SupplierListing.objects.create(
+            supplier_key="direct_liquidation",
+            external_id="888618",
+            title="Sample lot",
+            asking_price=Decimal("86.32"),
+            manifest_hash="abc123",
+            last_fetched_at=timezone.now(),
+        )
+        self.batch = CatalogBatch.objects.create(
+            source_distributor="Direct Liquidation",
+            source_file="/data/manifests/direct_liquidation/888618.xlsx",
+            file_hash="abc123",
+        )
+
+    def test_resolve_supplier_listing_by_manifest_hash(self):
+        self.batch.source_file = "/data/manifests/direct_liquidation/manual_name.xlsx"
+        self.batch.save(update_fields=["source_file"])
+
+        resolved = resolve_supplier_listing_for_batch(self.batch)
+
+        self.assertEqual(resolved, self.listing)
+
+    def test_resolve_supplier_listing_by_external_id_filename(self):
+        self.batch.file_hash = "different-hash"
+        self.batch.save(update_fields=["file_hash"])
+
+        resolved = resolve_supplier_listing_for_batch(self.batch)
+
+        self.assertEqual(resolved, self.listing)
+
+    def test_link_supplier_listing_for_batch_persists_fk(self):
+        linked = link_supplier_listing_for_batch(self.batch)
+
+        self.batch.refresh_from_db()
+        self.assertEqual(linked, self.listing)
+        self.assertEqual(self.batch.supplier_listing_id, self.listing.id)
+
+    def test_batch_detail_auto_links_listing_from_manifest_filename(self):
+        url = reverse("catalog:batch_detail", args=[self.batch.id])
+        response = self.client.get(url)
+
+        self.batch.refresh_from_db()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.batch.supplier_listing_id, self.listing.id)
+        self.assertContains(response, "Supplier listing")
+        self.assertContains(response, "$86.32")
+
+
+class BatchEnrichViewTests(TestCase):
+
+    def setUp(self):
+        self.batch = CatalogBatch.objects.create(
+            source_distributor="Direct Liquidation",
+            source_file="test.xlsx",
+        )
+        self.matched_item = RawCatalogItem.objects.create(
+            catalog_batch=self.batch,
+            raw_title="Matched item",
+            enrichment_status=EnrichmentStatus.MATCHED,
+        )
+        self.pending_item = RawCatalogItem.objects.create(
+            catalog_batch=self.batch,
+            raw_title="Pending item",
+            enrichment_status=EnrichmentStatus.PENDING,
+        )
+        CatalogItemIdentifier.objects.create(
+            catalog_item=self.pending_item,
+            identifier_type=IdentifierType.UPC,
+            value="012345678905",
+        )
+
+    @patch.object(ProductEnrichmentService, "lookup_by_upc")
+    def test_enrich_all_skips_matched_items(self, mock_lookup):
+        mock_lookup.return_value = {
+            "success": True,
+            "provider": "upcitemdb",
+            "products": [{"upc_code": "012345678905", "title": "Lookup Title"}],
+        }
+
+        response = self.client.post(
+            reverse("catalog:batch_enrich", args=[self.batch.id]),
+            data="{}",
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["matched"], 1)
+        self.assertEqual(mock_lookup.call_count, 1)
+        self.pending_item.refresh_from_db()
+        self.assertEqual(self.pending_item.enrichment_status, EnrichmentStatus.MATCHED)
+
+    @patch.object(ProductEnrichmentService, "lookup_by_upc")
+    def test_enrich_selected_can_reattempt_matched_items(self, mock_lookup):
+        CatalogItemIdentifier.objects.create(
+            catalog_item=self.matched_item,
+            identifier_type=IdentifierType.UPC,
+            value="012345678905",
+        )
+        mock_lookup.return_value = {
+            "success": True,
+            "provider": "upcitemdb",
+            "products": [{"upc_code": "012345678905", "title": "Updated Title"}],
+        }
+
+        response = self.client.post(
+            reverse("catalog:batch_enrich", args=[self.batch.id]),
+            data='{"item_ids": [%d]}' % self.matched_item.id,
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(mock_lookup.call_count, 1)
+        self.assertEqual(response.json()["matched"], 1)
+
+
+class CatalogItemRawDataViewTests(TestCase):
+
+    def setUp(self):
+        self.batch = CatalogBatch.objects.create(
+            source_distributor="Direct Liquidation",
+            source_file="test.xlsx",
+        )
+        self.item = RawCatalogItem.objects.create(
+            catalog_batch=self.batch,
+            raw_title="Sample item",
+            raw_data={"Title": "Sample item", "UPC": "123"},
+        )
+
+    def test_raw_data_returns_json_payload(self):
+        url = reverse(
+            "catalog:item_raw_data",
+            args=[self.batch.id, self.item.id],
+        )
+        response = self.client.get(url)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["raw_data"]["UPC"], "123")
+
+    def test_raw_data_returns_null_when_missing(self):
+        self.item.raw_data = None
+        self.item.save(update_fields=["raw_data"])
+
+        url = reverse(
+            "catalog:item_raw_data",
+            args=[self.batch.id, self.item.id],
+        )
+        response = self.client.get(url)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(response.json()["raw_data"])

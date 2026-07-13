@@ -115,6 +115,7 @@ class RawCatalogItemAdmin(admin.ModelAdmin):
     readonly_fields = (
         "ingested_at",
         "last_enrichment_attempt",
+        "enrichment_error",
     )
     inlines = (CatalogItemIdentifierInline,)
 
@@ -122,6 +123,7 @@ class RawCatalogItemAdmin(admin.ModelAdmin):
         "raw_title",
         "product",
         "enrichment_status",
+        "display_enrichment_error",
         "display_identifiers",
         "manufacturer",
         "quantity",
@@ -146,3 +148,9 @@ class RawCatalogItemAdmin(admin.ModelAdmin):
             f"{identifier.identifier_type}:{identifier.value}"
             for identifier in obj.identifiers.all()
         )
+
+    @admin.display(description="Error")
+    def display_enrichment_error(self, obj):
+        if not obj.enrichment_error:
+            return "—"
+        return obj.enrichment_error[:80]

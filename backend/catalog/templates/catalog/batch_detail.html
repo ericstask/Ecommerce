@@ -1,0 +1,299 @@
+{% extends "catalog/base.html" %}
+{% load catalog_extras static %}
+
+{% block title %}Batch #{{ batch.id }}{% endblock %}
+
+{% block content %}
+<nav aria-label="breadcrumb" class="mb-3">
+  <ol class="breadcrumb mb-0">
+    <li class="breadcrumb-item"><a href="{% url 'catalog:batch_list' %}">Batches</a></li>
+    <li class="breadcrumb-item active" aria-current="page">Batch #{{ batch.id }}</li>
+  </ol>
+</nav>
+
+<div class="card shadow-sm mb-4">
+  <div class="card-body">
+    <div class="row g-4">
+      <div class="col-lg-7">
+        <h1 class="h4 mb-3">Batch #{{ batch.id }}</h1>
+        <dl class="row mb-0">
+          <dt class="col-sm-3 text-muted">Supplier</dt>
+          <dd class="col-sm-9 mb-2">
+            <span class="fw-semibold">{{ batch.source_distributor }}</span>
+            {% if batch.supplier_listing %}
+            <div class="small text-muted">
+              {{ batch.supplier_listing.supplier_key }}:{{ batch.supplier_listing.external_id }}
+            </div>
+            {% endif %}
+          </dd>
+
+          <dt class="col-sm-3 text-muted">Manifest</dt>
+          <dd class="col-sm-9 mb-2 font-monospace small">{{ batch.source_file|basename }}</dd>
+
+          <dt class="col-sm-3 text-muted">Imported</dt>
+          <dd class="col-sm-9 mb-0">
+            <time datetime="{{ batch.ingested_at|date:'c' }}">
+              {{ batch.ingested_at|date:"M j, Y g:i A" }}
+            </time>
+          </dd>
+        </dl>
+      </div>
+
+      <div class="col-lg-5">
+        <div class="row g-2" id="batch-status-cards">
+          <div class="col-6">
+            <div class="border rounded p-3 bg-light h-100">
+              <div class="text-muted small">Total items</div>
+              <div class="fs-4 fw-semibold" data-count="item_count">{{ batch.item_count }}</div>
+            </div>
+          </div>
+          <div class="col-6">
+            <div class="border rounded p-3 bg-light h-100">
+              <div class="text-muted small">Matched</div>
+              <div class="fs-4 fw-semibold text-success" data-count="matched_count">{{ batch.matched_count }}</div>
+            </div>
+          </div>
+          <div class="col-6">
+            <div class="border rounded p-3 bg-light h-100">
+              <div class="text-muted small">Pending</div>
+              <div class="fs-4 fw-semibold text-warning" data-count="pending_count">{{ batch.pending_count }}</div>
+            </div>
+          </div>
+          <div class="col-6">
+            <div class="border rounded p-3 bg-light h-100">
+              <div class="text-muted small">Not found</div>
+              <div class="fs-4 fw-semibold text-secondary" data-count="not_found_count">{{ batch.not_found_count }}</div>
+            </div>
+          </div>
+          {% if batch.error_count %}
+          <div class="col-12">
+            <div class="border rounded p-3 bg-light">
+              <div class="text-muted small">Errors</div>
+              <div class="fs-5 fw-semibold text-danger" data-count="error_count">{{ batch.error_count }}</div>
+            </div>
+          </div>
+          {% endif %}
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+{% if listing_summary %}
+<div class="card shadow-sm mb-4">
+  <div class="card-body">
+    <div class="d-flex flex-wrap align-items-start justify-content-between gap-2 mb-3">
+      <h2 class="h6 mb-0">Supplier listing</h2>
+      {% if listing_summary.listing_url %}
+      <a href="{{ listing_summary.listing_url }}" class="small" target="_blank" rel="noopener noreferrer">
+        View on supplier site
+      </a>
+      {% endif %}
+    </div>
+    {% if listing_summary.title %}
+    <p class="text-muted small mb-3">{{ listing_summary.title }}</p>
+    {% endif %}
+    <div class="row g-2">
+      <div class="col-sm-6 col-lg-3">
+        <div class="border rounded p-3 bg-light h-100">
+          <div class="text-muted small">Ask price</div>
+          <div class="fs-5 fw-semibold">
+            {% if listing_summary.asking_price is not None %}
+              ${{ listing_summary.asking_price|floatformat:2 }}
+            {% else %}
+              <span class="text-muted">—</span>
+            {% endif %}
+          </div>
+        </div>
+      </div>
+      {% if listing_summary.highest_offer is not None %}
+      <div class="col-sm-6 col-lg-3">
+        <div class="border rounded p-3 bg-light h-100">
+          <div class="text-muted small">Highest offer</div>
+          <div class="fs-5 fw-semibold">${{ listing_summary.highest_offer|floatformat:2 }}</div>
+        </div>
+      </div>
+      {% endif %}
+      <div class="col-sm-6 col-lg-3">
+        <div class="border rounded p-3 bg-light h-100">
+          <div class="text-muted small">Lot size</div>
+          <div class="fs-5 fw-semibold">
+            {% if listing_summary.lot_size %}
+              {{ listing_summary.lot_size }}
+            {% else %}
+              <span class="text-muted">—</span>
+            {% endif %}
+          </div>
+        </div>
+      </div>
+      <div class="col-sm-6 col-lg-3">
+        <div class="border rounded p-3 bg-light h-100">
+          <div class="text-muted small">Condition</div>
+          <div class="fs-6 fw-semibold">
+            {% if listing_summary.condition %}
+              {{ listing_summary.condition }}
+            {% else %}
+              <span class="text-muted">—</span>
+            {% endif %}
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+{% endif %}
+
+<div class="card shadow-sm">
+  <div class="card-header bg-white d-flex flex-wrap align-items-center justify-content-between gap-2">
+    <h2 class="h6 mb-0">Manifest items</h2>
+    <div class="d-flex flex-wrap gap-2">
+      <button
+        type="button"
+        class="btn btn-primary btn-sm"
+        id="enrich-all-pending-btn"
+        {% if batch.pending_count == 0 and batch.not_found_count == 0 and batch.error_count == 0 %}disabled{% endif %}
+      >
+        <span class="spinner-border spinner-border-sm me-1 d-none" id="enrich-all-spinner" role="status"></span>
+        Enrich all pending (<span id="pending-count-label">{{ batch.pending_count|add:batch.not_found_count|add:batch.error_count }}</span>)
+      </button>
+      <button type="button" class="btn btn-outline-primary btn-sm" id="enrich-selected-btn" disabled>
+        <span class="spinner-border spinner-border-sm me-1 d-none" id="enrich-selected-spinner" role="status"></span>
+        Enrich selected (<span id="selected-count-label">0</span>)
+      </button>
+    </div>
+  </div>
+
+  <div class="alert alert-success mb-0 rounded-0 border-0 border-bottom py-2 d-none" id="enrich-success-alert"></div>
+  <div class="alert alert-danger mb-0 rounded-0 border-0 border-bottom py-2 d-none" id="enrich-error-alert"></div>
+
+  <div class="table-responsive">
+    <table class="table table-hover align-middle mb-0" id="batch-items-table">
+      <thead class="table-light">
+        <tr>
+          <th scope="col" class="ps-3 select-column" style="width: 3.5rem;">
+            <div class="form-check mb-0 d-flex flex-column align-items-center gap-1">
+              <span class="small text-muted fw-semibold">Select</span>
+              <input
+                class="form-check-input item-select-checkbox"
+                type="checkbox"
+                id="select-all-items"
+                aria-label="Select all items"
+                {% if not items %}disabled{% endif %}
+              >
+            </div>
+          </th>
+          <th scope="col">#</th>
+          <th scope="col">Item</th>
+          <th scope="col">UPC</th>
+          <th scope="col" class="text-end">Qty</th>
+          <th scope="col" class="text-end">Unit cost</th>
+          <th scope="col" class="text-end">Weight</th>
+          <th scope="col">Product</th>
+          <th scope="col">Raw data</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for item in items %}
+        <tr data-item-id="{{ item.id }}">
+          <td class="ps-3 select-column">
+            <div class="form-check mb-0 d-flex justify-content-center">
+              <input
+                class="form-check-input item-select item-select-checkbox"
+                type="checkbox"
+                value="{{ item.id }}"
+                id="select-item-{{ item.id }}"
+                aria-label="Select item {{ item.id }}"
+              >
+            </div>
+          </td>
+          <td class="text-muted">{{ forloop.counter }}</td>
+          <td>
+            <div class="fw-semibold">{{ item.raw_title }}</div>
+            {% if item.manufacturer %}
+            <div class="small text-muted">{{ item.manufacturer }}</div>
+            {% endif %}
+          </td>
+          <td class="font-monospace small">{{ item|item_upc|default:"—" }}</td>
+          <td class="text-end">{{ item.quantity }}</td>
+          <td class="text-end">
+            {% if item.supplier_unit_cost is not None %}
+              ${{ item.supplier_unit_cost }}
+            {% else %}
+              <span class="text-muted">—</span>
+            {% endif %}
+          </td>
+          <td class="text-end">
+            {% if item.weight_lbs is not None %}
+              {{ item.weight_lbs }} lb
+            {% else %}
+              <span class="text-muted">—</span>
+            {% endif %}
+          </td>
+          <td class="item-product-cell">
+            <span class="badge {{ item.enrichment_status|enrichment_badge_class }}">
+              {{ item.get_enrichment_status_display }}
+            </span>
+            {% if item.product %}
+            <div class="small mt-1">{{ item.product.title }}</div>
+            {% if item.product.brand %}
+            <div class="small text-muted">{{ item.product.brand }}</div>
+            {% endif %}
+            {% endif %}
+            {% if item.enrichment_error %}
+            <button
+              type="button"
+              class="btn btn-link btn-sm text-danger p-0 mt-1 view-enrichment-error-btn"
+              data-item-title="{{ item.raw_title|escape }}"
+              data-enrichment-error="{{ item.enrichment_error|escape }}"
+            >
+              View error
+            </button>
+            {% endif %}
+          </td>
+          <td>
+            <button
+              type="button"
+              class="btn btn-sm btn-outline-secondary view-raw-data-btn"
+              data-item-id="{{ item.id }}"
+              data-item-title="{{ item.raw_title|escape }}"
+              {% if not item.raw_data %}disabled{% endif %}
+            >
+              View JSON
+            </button>
+          </td>
+        </tr>
+        {% empty %}
+        <tr>
+          <td colspan="9" class="text-center text-muted py-4">No items in this batch.</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="modal fade" id="detail-modal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-lg modal-dialog-scrollable">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h2 class="modal-title h5" id="detail-modal-heading"></h2>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body">
+        <p class="small text-muted mb-2" id="detail-modal-title"></p>
+        <div class="text-muted d-none" id="detail-modal-loading">Loading…</div>
+        <div class="text-danger d-none" id="detail-modal-error"></div>
+        <pre class="bg-light border rounded p-3 small mb-0 d-none" id="detail-modal-body"><code></code></pre>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script id="batch-enrich-config" type="application/json">{"enrichUrl": "{% url 'catalog:batch_enrich' batch.pk %}", "rawDataUrlTemplate": "{% url 'catalog:item_raw_data' batch.pk 0 %}"}</script>
+<script src="{% static 'catalog/js/batch_detail.js' %}"></script>
+{% endblock %}

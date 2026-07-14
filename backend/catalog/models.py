@@ -604,3 +604,133 @@ class CatalogItemIdentifier(models.Model):
 
     def __str__(self):
         return f"{self.identifier_type}: {self.value}"
+
+
+class CatalogBatchLotScore(models.Model):
+    """
+    Persisted result of scoring a catalog batch against cached market snapshots.
+
+    New rows are appended on each score run so automated pipelines and the UI
+    can read the latest result without recomputing on every page load.
+    """
+    batch = models.ForeignKey(
+        CatalogBatch,
+        on_delete=models.CASCADE,
+        related_name="lot_scores",
+    )
+    marketplace = models.CharField(max_length=20, choices=Marketplace.choices)
+    scored_at = models.DateTimeField()
+    lot_score = models.DecimalField(
+        max_digits=6,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    composite_lot_score = models.DecimalField(
+        max_digits=6,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    total_items = models.PositiveIntegerField()
+    scorable_items = models.PositiveIntegerField()
+    skipped_items = models.PositiveIntegerField()
+    total_units = models.PositiveIntegerField(default=0)
+    supplier_listing_id = models.PositiveIntegerField(null=True, blank=True)
+    lot_metrics = models.JSONField()
+    item_results = models.JSONField()
+
+    class Meta:
+        ordering = ["-scored_at"]
+        indexes = [
+            models.Index(fields=["batch", "marketplace", "-scored_at"]),
+        ]
+
+    def __str__(self):
+        return (
+            f"batch={self.batch_id} marketplace={self.marketplace} "
+            f"composite={self.composite_lot_score} @{self.scored_at:%Y-%m-%d %H:%M}"
+        )
+
+
+class LotFilterPreference(models.Model):
+    """
+    Single global buyer-policy layer applied on top of lot scoring.
+
+    Scoring stays pure measurement; these preferences decide which scored lots
+    pass or get rejected. Each threshold is optional -- a null value disables
+    that rule. Stored as a singleton row (pk=1).
+    """
+    require_positive_profit = models.BooleanField(
+        default=False,
+        help_text="Reject lots whose estimated gross profit is not positive.",
+    )
+    min_composite_lot_score = models.DecimalField(
+        max_digits=6,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        help_text="Reject lots with a composite lot score below this value (0-100).",
+    )
+    min_gross_margin_percent = models.DecimalField(
+        max_digits=6,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        help_text="Reject lots with estimated gross margin below this percent.",
+    )
+    min_estimated_gross_profit = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        help_text="Reject lots with estimated gross profit below this dollar amount.",
+    )
+    min_scorable_unit_coverage_percent = models.DecimalField(
+        max_digits=6,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        help_text="Reject lots where fewer than this percent of units are scorable.",
+    )
+    max_asking_price_to_retail_ratio = models.DecimalField(
+        max_digits=8,
+        decimal_places=4,
+        null=True,
+        blank=True,
+        help_text="Reject lots whose ask/retail ratio exceeds this value.",
+    )
+    min_estimated_resale_multiple = models.DecimalField(
+        max_digits=8,
+        decimal_places=4,
+        null=True,
+        blank=True,
+        help_text="Reject lots with an estimated resale multiple below this value.",
+    )
+    max_category_concentration_index = models.DecimalField(
+        max_digits=6,
+        decimal_places=4,
+        null=True,
+        blank=True,
+        help_text="Reject lots with a category concentration index above this value (0-1).",
+    )
+    hide_rejected_batches = models.BooleanField(
+        default=False,
+        help_text="Hide rejected lots from the batch list by default.",
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "Lot filter preference"
+
+    def __str__(self):
+        return "Lot filter preferences"
+
+    def save(self, *args, **kwargs):
+        self.pk = 1
+        super().save(*args, **kwargs)
+
+    @classmethod
+    def load(cls):
+        obj, _ = cls.objects.get_or_create(pk=1)
+        return obj

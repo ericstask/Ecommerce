@@ -2,6 +2,7 @@ import logging
 
 from django.utils import timezone
 
+from catalog.ebay_environment import sandbox_empty_snapshot_warning
 from catalog.market.metrics import (
     auction_instability_penalty,
     casual_seller_opportunity,
@@ -196,6 +197,69 @@ class MarketSnapshotService:
         )
 
         return snapshot
+
+    def fetch_batch_snapshots(
+        self,
+        batch,
+        *,
+        marketplace=Marketplace.EBAY,
+        refresh=False,
+    ):
+        from catalog.batch_snapshots import matched_products_with_upc
+
+        products = matched_products_with_upc(batch)
+        results = {
+            "fetched": 0,
+            "skipped": 0,
+            "failed": 0,
+            "empty_snapshots": 0,
+            "total_products": len(products),
+            "marketplace": marketplace,
+            "warnings": [],
+        }
+
+        for product in products:
+            has_snapshot = ProductMarketSnapshot.objects.filter(
+                product_id=product.id,
+                marketplace=marketplace,
+            ).exists()
+
+            if has_snapshot and not refresh:
+                results["skipped"] += 1
+                continue
+
+            try:
+                snapshot = self.snapshot_product(product, marketplace=marketplace)
+            except Exception:
+                logger.exception(
+                    "Failed to fetch market snapshot for product %s",
+                    product.id,
+                    extra={"product_id": product.id, "marketplace": marketplace},
+                )
+                results["failed"] += 1
+                continue
+
+            if snapshot is None:
+                results["failed"] += 1
+            else:
+                results["fetched"] += 1
+                if snapshot.total_listings_count == 0:
+                    results["empty_snapshots"] += 1
+
+        warning = sandbox_empty_snapshot_warning(results["empty_snapshots"])
+        if warning is not None:
+            results["warnings"].append(warning)
+
+        logger.info(
+            "Batch snapshot fetch complete for batch_id=%s fetched=%s skipped=%s failed=%s",
+            batch.id,
+            results["fetched"],
+            results["skipped"],
+            results["failed"],
+            extra={"batch_id": batch.id, **results},
+        )
+
+        return results
 
     def snapshot_upc(self, upc, marketplace=Marketplace.EBAY, filters=None):
         product = Product.objects.filter(

@@ -1,0 +1,58 @@
+{% if lot_score_summary.has_score %}
+<div class="row g-2 mb-3" id="lot-score-summary-row">
+  {% for metric in lot_score_summary.summary_metrics %}
+  <div class="col-sm-6 col-lg-3">
+    <button
+      type="button"
+      class="lot-metric-help-trigger border rounded p-3 bg-light h-100 w-100 text-start"
+      {% if metric.help %}data-help="{{ metric.help.json }}"{% endif %}
+    >
+      <div class="d-flex align-items-start justify-content-between gap-2">
+        <div class="text-muted small">{{ metric.label }}</div>
+        {% if metric.help %}
+        <span class="text-primary small" aria-hidden="true">ⓘ</span>
+        {% endif %}
+      </div>
+      <div class="{% if metric.large %}fs-3{% else %}fs-5{% endif %} fw-semibold {{ metric.tone_class }}">
+        {{ metric.display_value }}
+      </div>
+      {% if metric.help %}
+      <div class="small text-primary mt-2">Click for details</div>
+      {% endif %}
+    </button>
+  </div>
+  {% endfor %}
+</div>
+
+{% if lot_score_summary.metrics %}
+<div class="collapse" id="lot-score-details">
+  <div class="row g-2">
+    {% for metric in lot_score_summary.metrics %}
+    <div class="col-sm-6 col-lg-4 col-xl-3">
+      <button
+        type="button"
+        class="lot-metric-help-trigger border rounded p-3 h-100 w-100 text-start"
+        {% if metric.help %}data-help="{{ metric.help.json }}"{% endif %}
+      >
+        <div class="d-flex align-items-start justify-content-between gap-2">
+          <div class="text-muted small">{{ metric.label }}</div>
+          {% if metric.help %}
+          <span class="text-primary small" aria-hidden="true">ⓘ</span>
+          {% endif %}
+        </div>
+        <div class="fw-semibold">{{ metric.display_value }}</div>
+        {% if metric.help %}
+        <div class="small text-primary mt-2">Click for details</div>
+        {% endif %}
+      </button>
+    </div>
+    {% endfor %}
+  </div>
+</div>
+{% endif %}
+{% else %}
+<p class="text-muted small mb-0">
+  No scorable items yet. Enrich manifest rows to products and ensure eBay market snapshots
+  exist for matched UPCs, then score the lot.
+</p>
+{% endif %}

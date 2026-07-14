@@ -3,6 +3,8 @@ from decimal import Decimal, ROUND_HALF_UP
 
 from django.utils import timezone
 
+from catalog.batch_listing import resolve_supplier_listing_for_batch
+from catalog.lot_score_storage import latest_lot_score_result, persist_lot_score_result
 from catalog.market.registry import MARKET_PROVIDERS
 from catalog.models import (
     CatalogBatch,
@@ -12,6 +14,7 @@ from catalog.models import (
     RawCatalogItem,
 )
 from catalog.scoring.item_score import score_catalog_item
+from catalog.scoring.lot_metrics import compute_lot_metrics
 from catalog.services.market_snapshot import MarketSnapshotService
 
 logger = logging.getLogger(__name__)
@@ -67,6 +70,11 @@ class LotScoringService:
         result["scorable"] = True
         result["marketplace"] = marketplace
         result["quantity"] = catalog_item.quantity
+        result["snapshot_metrics"] = {
+            "lowest_active_price": snapshot.lowest_active_price,
+            "reference_retail_price": snapshot.reference_retail_price,
+            "liquidation_saturation_penalty": snapshot.liquidation_saturation_penalty,
+        }
         return result
 
     def score_batch(
@@ -82,7 +90,7 @@ class LotScoringService:
                 f"Available: {', '.join(MARKET_PROVIDERS)}",
             )
 
-        items = (
+        items = list(
             RawCatalogItem.objects.filter(catalog_batch=batch)
             .select_related("product")
             .order_by("id")
@@ -118,6 +126,16 @@ class LotScoringService:
                 rounding=ROUND_HALF_UP,
             )
 
+        supplier_listing = resolve_supplier_listing_for_batch(batch)
+        if supplier_listing is None and batch.supplier_listing_id:
+            supplier_listing = batch.supplier_listing
+
+        lot_metrics = compute_lot_metrics(
+            catalog_items=items,
+            item_results=item_results,
+            supplier_listing=supplier_listing,
+        )
+
         return {
             "batch_id": batch.id,
             "marketplace": marketplace,
@@ -127,12 +145,37 @@ class LotScoringService:
             "skipped_items": skipped_count,
             "total_units": weight_sum,
             "lot_score": lot_score,
+            "lot_metrics": lot_metrics,
+            "supplier_listing_id": supplier_listing.id if supplier_listing else None,
             "items": item_results,
         }
+
+    def score_and_persist_batch(
+        self,
+        batch,
+        *,
+        marketplace=Marketplace.EBAY,
+        fetch_missing_snapshots=False,
+    ):
+        score_result = self.score_batch(
+            batch,
+            marketplace=marketplace,
+            fetch_missing_snapshots=fetch_missing_snapshots,
+        )
+        record = persist_lot_score_result(batch, score_result)
+        score_result["lot_score_id"] = record.id
+        return score_result
+
+    def latest_batch_score(self, batch, *, marketplace=Marketplace.EBAY):
+        return latest_lot_score_result(batch, marketplace=marketplace)
 
     def score_batch_id(self, batch_id, **kwargs):
         batch = CatalogBatch.objects.get(pk=batch_id)
         return self.score_batch(batch, **kwargs)
+
+    def score_and_persist_batch_id(self, batch_id, **kwargs):
+        batch = CatalogBatch.objects.get(pk=batch_id)
+        return self.score_and_persist_batch(batch, **kwargs)
 
     def _latest_snapshot(self, product_id, marketplace):
         return (

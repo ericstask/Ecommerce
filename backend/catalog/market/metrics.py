@@ -84,6 +84,124 @@ def wholesale_pricing_cushion(reference_retail_price, wholesale_cost, lowest_act
     )
 
 
+DEMAND_DENSITY_THRESHOLD = Decimal("5")
+
+
+def demand_density_boost(
+    top_listings_watch_count,
+    total_listings_count,
+    threshold=DEMAND_DENSITY_THRESHOLD,
+):
+    """
+    Boost from watch interest normalized by active supply (watchers per listing).
+
+    Unlike the raw pooled watch boost, this measures demand *intensity* relative
+    to how many listings compete for it. Needs only eBay snapshot fields, so it
+    works for suppliers (like Direct Liquidation) that omit cost/weight.
+
+    Returns 0.0 through 1.0, or None when inputs are missing.
+    """
+    if top_listings_watch_count is None or not total_listings_count:
+        return None
+
+    density = Decimal(top_listings_watch_count) / Decimal(total_listings_count)
+    if density <= 0:
+        return Decimal("0")
+
+    threshold = Decimal(threshold)
+    if density >= threshold:
+        return Decimal("1.0000")
+
+    return (density / threshold).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+
+
+PRICE_RETENTION_FULL_MARKDOWN_PERCENT = Decimal("80")
+
+
+def price_retention_boost(
+    ebay_price_delta_percent,
+    full_markdown_percent=PRICE_RETENTION_FULL_MARKDOWN_PERCENT,
+):
+    """
+    Boost when the eBay floor holds close to reference retail (strong price
+    retention / predictable resale value).
+
+    ``ebay_price_delta_percent`` is how far the lowest active price sits below
+    reference retail. A small delta means the market defends price; a large
+    markdown means value erodes fast. Derived purely from stored snapshot
+    fields, so it is DL-safe.
+
+    Returns 0.0 through 1.0, or None when the delta is unavailable.
+    """
+    if ebay_price_delta_percent is None:
+        return None
+
+    delta = Decimal(ebay_price_delta_percent)
+    if delta <= 0:
+        return Decimal("1.0000")
+
+    full_markdown_percent = Decimal(full_markdown_percent)
+    if full_markdown_percent <= 0 or delta >= full_markdown_percent:
+        return Decimal("0")
+
+    retention = (full_markdown_percent - delta) / full_markdown_percent
+    return retention.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+
+
+MARKET_LIQUIDITY_FLOOR = Decimal("3")
+MARKET_LIQUIDITY_FULL = Decimal("25")
+
+
+def market_liquidity_boost(
+    total_listings_count,
+    floor=MARKET_LIQUIDITY_FLOOR,
+    full=MARKET_LIQUIDITY_FULL,
+):
+    """
+    Boost for a healthy amount of comparable supply on eBay.
+
+    Enough active listings means the demand/price signals can be trusted;
+    oversupply risk is handled separately by liquidation saturation. Returns
+    None when there is no market at all (nothing to gauge), otherwise ramps
+    from ``floor`` listings up to full confidence at ``full`` listings.
+    """
+    if not total_listings_count:
+        return None
+
+    count = Decimal(total_listings_count)
+    floor = Decimal(floor)
+    full = Decimal(full)
+
+    if count <= floor:
+        return Decimal("0")
+    if count >= full:
+        return Decimal("1.0000")
+
+    return ((count - floor) / (full - floor)).quantize(
+        Decimal("0.0001"),
+        rounding=ROUND_HALF_UP,
+    )
+
+
+def fresh_market_boost(fresh_listing_percent):
+    """
+    Boost when a healthy share of listings are freshly created, signalling an
+    active, turning-over category rather than stale inventory.
+
+    Returns 0.0 through 1.0, or None when the percentage is unavailable.
+    """
+    if fresh_listing_percent is None:
+        return None
+
+    fresh = Decimal(fresh_listing_percent) / Decimal("100")
+    if fresh < 0:
+        return Decimal("0")
+    if fresh > 1:
+        return Decimal("1.0000")
+
+    return fresh.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+
+
 WATCH_ATTENTION_THRESHOLD = 25
 
 
@@ -136,16 +254,17 @@ def shipping_margin_pressure(weight_lbs, competitor_free_shipping_percent):
 
     Pair with manifest weight_lbs at item score time. Returns 0.0 (no squeeze)
     through 1.0 (max margin pressure).
+
+    Weight is required to size the penalty. When weight_lbs is unknown (e.g.
+    Direct Liquidation manifests omit it), return None so the signal is excluded
+    rather than applying a phantom penalty we cannot substantiate.
     """
-    if competitor_free_shipping_percent is None:
+    if competitor_free_shipping_percent is None or weight_lbs is None:
         return None
 
     free_ratio = Decimal(competitor_free_shipping_percent) / Decimal("100")
     if free_ratio <= 0:
         return Decimal("0")
-
-    if weight_lbs is None:
-        return free_ratio.quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
 
     weight_lbs = Decimal(weight_lbs)
     if weight_lbs >= HEAVY_ITEM_LBS:

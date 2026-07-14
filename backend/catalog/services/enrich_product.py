@@ -10,6 +10,7 @@ import logging
 from django.db import transaction
 from django.utils import timezone
 
+from catalog.identifiers import normalize_upc
 from catalog.lookup.registry import LOOKUP_PROVIDERS
 from catalog.models import (
     EnrichmentStatus,
@@ -27,6 +28,14 @@ logger = logging.getLogger(__name__)
 class ProductEnrichmentService:
 
     def lookup_by_upc(self, upc):
+        upc = normalize_upc(upc)
+        if not upc:
+            return {
+                "success": False,
+                "provider": None,
+                "products": [],
+            }
+
         # Providers are tried in registry order; first match wins.
         for provider in LOOKUP_PROVIDERS:
             provider_name = provider.__class__.__name__
@@ -63,7 +72,12 @@ class ProductEnrichmentService:
     @transaction.atomic
     def enrich_item(self, item):
         now = timezone.now()
-        upc = item.get_identifier_value(IdentifierType.UPC)
+        upc = normalize_upc(item.get_identifier_value(IdentifierType.UPC))
+
+        if upc and upc != item.get_identifier_value(IdentifierType.UPC):
+            item.identifiers.filter(identifier_type=IdentifierType.UPC).update(
+                value=upc,
+            )
 
         if not upc:
             logger.info(
@@ -82,6 +96,21 @@ class ProductEnrichmentService:
                 ],
             )
             return item
+
+        existing_product = self._find_product_by_upc(upc)
+        if existing_product:
+            logger.info(
+                "Linked catalog item %s to existing product %s (upc=%s)",
+                item.id,
+                existing_product.id,
+                upc,
+                extra={
+                    **self._log_context(item),
+                    "upc": upc,
+                    "product_id": existing_product.id,
+                },
+            )
+            return self._link_item_to_product(item, existing_product, now)
 
         try:
             result = self.lookup_by_upc(upc)
@@ -238,7 +267,7 @@ class ProductEnrichmentService:
         return results
 
     def _upsert_product(self, product_data, raw_item=None, source=""):
-        upc = product_data.get("upc_code")
+        upc = normalize_upc(product_data.get("upc_code"))
         product = None
 
         # Deduplicate products by UPC identifier, not by title.
@@ -279,7 +308,7 @@ class ProductEnrichmentService:
 
         if product_data.get("upc_code"):
             identifiers.append(
-                (IdentifierType.UPC, product_data["upc_code"], source),
+                (IdentifierType.UPC, normalize_upc(product_data["upc_code"]), source),
             )
 
         # MPNs come from the manifest import, not the lookup API.
@@ -316,6 +345,39 @@ class ProductEnrichmentService:
         }
 
         return {key: value for key, value in fields.items() if value is not None}
+
+    def _find_product_by_upc(self, upc):
+        upc = normalize_upc(upc)
+        if not upc:
+            return None
+
+        product_identifier = (
+            ProductIdentifier.objects.select_related("product")
+            .filter(identifier_type=IdentifierType.UPC, value=upc)
+            .first()
+        )
+        return product_identifier.product if product_identifier else None
+
+    def _link_item_to_product(self, item, product, now):
+        product.data_integrity_multiplier = data_integrity_multiplier(
+            product,
+            raw_item=item,
+        )
+        product.save(update_fields=["data_integrity_multiplier"])
+
+        item.product = product
+        item.enrichment_status = EnrichmentStatus.MATCHED
+        item.enrichment_error = None
+        item.last_enrichment_attempt = now
+        item.save(
+            update_fields=[
+                "product",
+                "enrichment_status",
+                "enrichment_error",
+                "last_enrichment_attempt",
+            ],
+        )
+        return item
 
     def _log_context(self, item):
         return {

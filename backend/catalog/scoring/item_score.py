@@ -2,6 +2,10 @@ from decimal import Decimal, ROUND_HALF_UP
 
 from catalog.market.metrics import (
     competition_penalty,
+    demand_density_boost,
+    fresh_market_boost,
+    market_liquidity_boost,
+    price_retention_boost,
     shipping_margin_pressure,
     title_optimization_bonus_points,
     visual_trust_bonus_points,
@@ -25,6 +29,10 @@ LISTING_STABILITY_WEIGHT = Decimal("5")
 TURNOVER_WEIGHT = Decimal("8")
 VELOCITY_WEIGHT = Decimal("8")
 CLUSTER_TIGHTNESS_WEIGHT = Decimal("5")
+DEMAND_DENSITY_WEIGHT = Decimal("10")
+PRICE_RETENTION_WEIGHT = Decimal("6")
+MARKET_LIQUIDITY_WEIGHT = Decimal("5")
+FRESH_MARKET_WEIGHT = Decimal("5")
 
 
 def _decimal(value):
@@ -37,6 +45,28 @@ def _boost_points(boost, weight):
     if boost is None:
         return Decimal("0")
     return Decimal(boost) * weight
+
+
+def market_demand_boosts(snapshot):
+    """
+    Compute DL-safe opportunity boosts derived purely from stored eBay snapshot
+    fields (no manifest cost/weight required).
+    """
+    return {
+        "demand_density_boost": demand_density_boost(
+            snapshot.top_listings_watch_count,
+            snapshot.total_listings_count,
+        ),
+        "price_retention_boost": price_retention_boost(
+            snapshot.ebay_price_delta_percent,
+        ),
+        "market_liquidity_boost": market_liquidity_boost(
+            snapshot.total_listings_count,
+        ),
+        "fresh_market_boost": fresh_market_boost(
+            snapshot.fresh_listing_percent,
+        ),
+    }
 
 
 def margin_points_from_cushion(cushion_percent):
@@ -77,6 +107,12 @@ def opportunity_points(snapshot):
     points += shipping_window_bonus_points(
         snapshot.shipping_window_opportunity_boost,
     ) or Decimal("0")
+
+    demand_boosts = market_demand_boosts(snapshot)
+    points += _boost_points(demand_boosts["demand_density_boost"], DEMAND_DENSITY_WEIGHT)
+    points += _boost_points(demand_boosts["price_retention_boost"], PRICE_RETENTION_WEIGHT)
+    points += _boost_points(demand_boosts["market_liquidity_boost"], MARKET_LIQUIDITY_WEIGHT)
+    points += _boost_points(demand_boosts["fresh_market_boost"], FRESH_MARKET_WEIGHT)
 
     if points > MAX_OPPORTUNITY_POINTS:
         return MAX_OPPORTUNITY_POINTS
@@ -157,6 +193,8 @@ def score_catalog_item(catalog_item, snapshot, product=None):
     )
     adjusted_score = max(SCORE_MIN, min(SCORE_MAX, adjusted_score))
 
+    demand_boosts = market_demand_boosts(snapshot)
+
     return {
         "raw_score": raw_score,
         "adjusted_score": adjusted_score,
@@ -171,6 +209,10 @@ def score_catalog_item(catalog_item, snapshot, product=None):
             "competition_penalty": competition_penalty(
                 snapshot.competition_concentration_index,
             ),
+            "demand_density_boost": demand_boosts["demand_density_boost"],
+            "price_retention_boost": demand_boosts["price_retention_boost"],
+            "market_liquidity_boost": demand_boosts["market_liquidity_boost"],
+            "fresh_market_boost": demand_boosts["fresh_market_boost"],
         },
         "snapshot_id": snapshot.id,
         "product_id": product.id,

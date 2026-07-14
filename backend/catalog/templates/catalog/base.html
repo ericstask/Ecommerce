@@ -52,6 +52,17 @@
       border-color: #0d6efd;
       box-shadow: 0 0 0 0.2rem rgba(13, 110, 253, 0.25);
     }
+
+    .lot-metric-help-trigger {
+      cursor: pointer;
+      transition: box-shadow 0.15s ease, border-color 0.15s ease;
+    }
+
+    .lot-metric-help-trigger:hover,
+    .lot-metric-help-trigger:focus-visible {
+      border-color: rgba(13, 110, 253, 0.5) !important;
+      box-shadow: 0 0 0 0.2rem rgba(13, 110, 253, 0.15);
+    }
   </style>
   {% block extra_head %}{% endblock %}
 </head>
@@ -60,13 +71,22 @@
     <div class="container">
       <a class="navbar-brand" href="{% url 'catalog:batch_list' %}">Liquidation Catalog</a>
       <div class="navbar-nav ms-auto">
-        <a class="nav-link active" href="{% url 'catalog:batch_list' %}">Batches</a>
+        <a class="nav-link" href="{% url 'catalog:batch_list' %}">Batches</a>
+        <a class="nav-link" href="{% url 'catalog:preferences' %}">Preferences</a>
         <a class="nav-link" href="{% url 'admin:index' %}">Admin</a>
       </div>
     </div>
   </nav>
 
   <main class="container pb-5">
+    {% if messages %}
+    {% for message in messages %}
+    <div class="alert alert-{{ message.tags }} alert-dismissible fade show" role="alert">
+      {{ message }}
+      <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+    </div>
+    {% endfor %}
+    {% endif %}
     {% block content %}{% endblock %}
   </main>
 

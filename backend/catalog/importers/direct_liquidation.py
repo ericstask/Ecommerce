@@ -4,6 +4,7 @@ import pandas as pd
 
 from catalog.models import IdentifierType
 
+from catalog.identifiers import normalize_upc
 from .base import CatalogImporter
 from .utils import clean_value
 
@@ -45,8 +46,7 @@ class DirectLiquidationImporter(CatalogImporter):
             if raw["UPC"] is not None:
                 identifiers.append({
                     "type": IdentifierType.UPC,
-                    # Excel may store UPCs as floats; normalize to string.
-                    "value": str(raw["UPC"]),
+                    "value": normalize_upc(raw["UPC"]),
                 })
 
             yield {

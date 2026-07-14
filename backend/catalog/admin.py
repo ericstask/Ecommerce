@@ -4,6 +4,7 @@ from .models import (
     CatalogBatch,
     CatalogItemIdentifier,
     IdentifierType,
+    LotFilterPreference,
     Product,
     ProductIdentifier,
     RawCatalogItem,
@@ -108,6 +109,19 @@ class ProductAdmin(admin.ModelAdmin):
     @admin.display(description="MPN")
     def display_mpn(self, obj):
         return obj.get_identifier_value(IdentifierType.MPN)
+
+
+@admin.register(LotFilterPreference)
+class LotFilterPreferenceAdmin(admin.ModelAdmin):
+    list_display = (
+        "id",
+        "require_positive_profit",
+        "min_composite_lot_score",
+        "min_gross_margin_percent",
+        "hide_rejected_batches",
+        "updated_at",
+    )
+    readonly_fields = ("updated_at",)
 
 
 @admin.register(RawCatalogItem)

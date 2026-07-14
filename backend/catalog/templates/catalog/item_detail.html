@@ -1,0 +1,332 @@
+{% extends "catalog/base.html" %}
+{% load catalog_extras static %}
+
+{% block title %}Item — {{ item.raw_title|truncatechars:40 }}{% endblock %}
+
+{% block content %}
+<nav aria-label="breadcrumb" class="mb-3">
+  <ol class="breadcrumb mb-0">
+    <li class="breadcrumb-item"><a href="{% url 'catalog:batch_list' %}">Batches</a></li>
+    <li class="breadcrumb-item">
+      <a href="{% url 'catalog:batch_detail' batch.pk %}">Batch #{{ batch.id }}</a>
+    </li>
+    <li class="breadcrumb-item active" aria-current="page">Item #{{ item.id }}</li>
+  </ol>
+</nav>
+
+<div class="card shadow-sm mb-4">
+  <div class="card-body">
+    <div class="d-flex flex-wrap align-items-start justify-content-between gap-3">
+      <div>
+        <h1 class="h4 mb-2">{{ item.raw_title }}</h1>
+        {% if item.manufacturer %}
+        <p class="text-muted mb-2">{{ item.manufacturer }}</p>
+        {% endif %}
+        <span class="badge {{ item.enrichment_status|enrichment_badge_class }}">
+          {{ item.get_enrichment_status_display }}
+        </span>
+      </div>
+      <a href="{% url 'catalog:batch_detail' batch.pk %}" class="btn btn-outline-secondary btn-sm">
+        Back to batch
+      </a>
+    </div>
+  </div>
+</div>
+
+<div class="row g-4 mb-4">
+  <div class="col-lg-6">
+    <div class="card shadow-sm h-100">
+      <div class="card-header bg-white">
+        <h2 class="h6 mb-0">Manifest details</h2>
+      </div>
+      <div class="card-body">
+        <dl class="row mb-0">
+          <dt class="col-sm-4 text-muted">Quantity</dt>
+          <dd class="col-sm-8 mb-2">{{ item.quantity }}</dd>
+
+          <dt class="col-sm-4 text-muted">Unit cost</dt>
+          <dd class="col-sm-8 mb-2">
+            {% if item.supplier_unit_cost is not None %}
+              ${{ item.supplier_unit_cost }}
+            {% else %}
+              <span class="text-muted">—</span>
+            {% endif %}
+          </dd>
+
+          <dt class="col-sm-4 text-muted">Weight</dt>
+          <dd class="col-sm-8 mb-2">
+            {% if item.weight_lbs is not None %}
+              {{ item.weight_lbs }} lb
+            {% else %}
+              <span class="text-muted">—</span>
+            {% endif %}
+          </dd>
+
+          <dt class="col-sm-4 text-muted">Manifest retail</dt>
+          <dd class="col-sm-8 mb-2">
+            {% if manifest_retail_total_display %}
+              {{ manifest_retail_total_display }}
+            {% else %}
+              <span class="text-muted">—</span>
+            {% endif %}
+          </dd>
+
+          <dt class="col-sm-4 text-muted">Imported</dt>
+          <dd class="col-sm-8 mb-0">
+            <time datetime="{{ item.ingested_at|date:'c' }}">
+              {{ item.ingested_at|date:"M j, Y g:i A" }}
+            </time>
+          </dd>
+        </dl>
+
+        {% if item_identifiers %}
+        <div class="mt-4">
+          <div class="small text-muted fw-semibold mb-2">Manifest identifiers</div>
+          <ul class="list-unstyled small mb-0">
+            {% for identifier in item_identifiers %}
+            <li class="font-monospace">{{ identifier.get_identifier_type_display }}: {{ identifier.value }}</li>
+            {% endfor %}
+          </ul>
+        </div>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+
+  <div class="col-lg-6">
+    <div class="card shadow-sm h-100">
+      <div class="card-header bg-white">
+        <h2 class="h6 mb-0">Product</h2>
+      </div>
+      <div class="card-body">
+        {% if item.product %}
+        <dl class="row mb-0">
+          <dt class="col-sm-4 text-muted">Title</dt>
+          <dd class="col-sm-8 mb-2">{{ item.product.title }}</dd>
+
+          {% if item.product.brand %}
+          <dt class="col-sm-4 text-muted">Brand</dt>
+          <dd class="col-sm-8 mb-2">{{ item.product.brand }}</dd>
+          {% endif %}
+
+          {% if item.product.manufacturer %}
+          <dt class="col-sm-4 text-muted">Manufacturer</dt>
+          <dd class="col-sm-8 mb-2">{{ item.product.manufacturer }}</dd>
+          {% endif %}
+
+          {% if item.product.category %}
+          <dt class="col-sm-4 text-muted">Category</dt>
+          <dd class="col-sm-8 mb-2">{{ item.product.category }}</dd>
+          {% endif %}
+
+          <dt class="col-sm-4 text-muted">UPC</dt>
+          <dd class="col-sm-8 mb-0 font-monospace small">{{ item|item_upc|default:"—" }}</dd>
+        </dl>
+
+        {% if product_identifiers %}
+        <div class="mt-4">
+          <div class="small text-muted fw-semibold mb-2">Product identifiers</div>
+          <ul class="list-unstyled small mb-0">
+            {% for identifier in product_identifiers %}
+            <li class="font-monospace">{{ identifier.get_identifier_type_display }}: {{ identifier.value }}</li>
+            {% endfor %}
+          </ul>
+        </div>
+        {% endif %}
+        {% else %}
+        <p class="text-muted small mb-0">
+          No linked product yet.
+          {% if item.enrichment_error %}
+          Enrichment failed with: {{ item.enrichment_error }}
+          {% else %}
+          Enrich this item from the batch page to match it to a product.
+          {% endif %}
+        </p>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="card shadow-sm mb-4 border-success" id="item-score-section">
+  <div class="card-body">
+    <h2 class="h5 mb-3">Item score</h2>
+
+    {% if item_score.scorable %}
+    <div class="row g-3 mb-4">
+      {% for metric in item_score.summary_metrics %}
+      <div class="col-sm-6 col-lg-3">
+        <button
+          type="button"
+          class="lot-metric-help-trigger border rounded p-3 bg-light h-100 w-100 text-start"
+          {% if metric.help %}data-help="{{ metric.help.json }}"{% endif %}
+        >
+          <div class="d-flex align-items-start justify-content-between gap-2">
+            <div class="text-muted small">{{ metric.label }}</div>
+            {% if metric.help %}
+            <span class="text-primary small" aria-hidden="true">ⓘ</span>
+            {% endif %}
+          </div>
+          <div class="{% if metric.large %}fs-3{% else %}fs-5{% endif %} fw-semibold {{ metric.tone_class }}">
+            {{ metric.display_value }}
+          </div>
+          {% if metric.help %}
+          <div class="small text-primary mt-2">Click for details</div>
+          {% endif %}
+        </button>
+      </div>
+      {% endfor %}
+      <div class="col-sm-6 col-lg-3">
+        <button
+          type="button"
+          class="lot-metric-help-trigger border rounded p-3 bg-light h-100 w-100 text-start"
+          {% if estimated_line_resale_help %}data-help="{{ estimated_line_resale_help.json }}"{% endif %}
+        >
+          <div class="d-flex align-items-start justify-content-between gap-2">
+            <div class="text-muted small">Estimated line resale</div>
+            {% if estimated_line_resale_help %}
+            <span class="text-primary small" aria-hidden="true">ⓘ</span>
+            {% endif %}
+          </div>
+          <div class="fs-5 fw-semibold">
+            {% if estimated_line_resale_display %}
+              {{ estimated_line_resale_display }}
+            {% else %}
+              <span class="text-muted">—</span>
+            {% endif %}
+          </div>
+          <div class="small text-muted mt-1">eBay floor × quantity</div>
+          {% if estimated_line_resale_help %}
+          <div class="small text-primary mt-2">Click for details</div>
+          {% endif %}
+        </button>
+      </div>
+    </div>
+
+    {% if item_score.components %}
+    <h3 class="h6 mb-3">Score breakdown</h3>
+    <div class="row g-2 mb-4">
+      {% for component in item_score.components %}
+      <div class="col-sm-6 col-lg-4 col-xl-3">
+        <button
+          type="button"
+          class="lot-metric-help-trigger border rounded p-3 h-100 w-100 text-start"
+          {% if component.help %}data-help="{{ component.help.json }}"{% endif %}
+        >
+          <div class="d-flex align-items-start justify-content-between gap-2">
+            <div class="text-muted small">{{ component.label }}</div>
+            {% if component.help %}
+            <span class="text-primary small" aria-hidden="true">ⓘ</span>
+            {% endif %}
+          </div>
+          <div class="fw-semibold">{{ component.display_value }}</div>
+          {% if component.help %}
+          <div class="small text-primary mt-2">Click for details</div>
+          {% endif %}
+        </button>
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
+    {% else %}
+    <div class="alert alert-secondary mb-0">
+      {{ item_score.reason_message }}
+    </div>
+    {% endif %}
+  </div>
+</div>
+
+{% if snapshot_summary %}
+<div class="card shadow-sm mb-4" id="item-snapshot-section">
+  <div class="card-body">
+    <div class="d-flex flex-wrap align-items-start justify-content-between gap-2 mb-3">
+      <h2 class="h6 mb-0">eBay market snapshot</h2>
+      <span class="small text-muted">
+        Fetched {{ snapshot_summary.fetched_at|date:"M j, Y g:i A" }}
+      </span>
+    </div>
+
+    {% if snapshot_summary.is_empty %}
+    <div class="alert alert-warning py-2 mb-3">
+      Snapshot exists but returned zero active listings. Market metrics may be empty in sandbox.
+    </div>
+    {% endif %}
+
+    <div class="row g-2">
+      {% for field in snapshot_summary.fields %}
+      <div class="col-sm-6 col-lg-3">
+        <button
+          type="button"
+          class="lot-metric-help-trigger border rounded p-3 bg-light h-100 w-100 text-start"
+          {% if field.help %}data-help="{{ field.help.json }}"{% endif %}
+        >
+          <div class="d-flex align-items-start justify-content-between gap-2">
+            <div class="text-muted small">{{ field.label }}</div>
+            {% if field.help %}
+            <span class="text-primary small" aria-hidden="true">ⓘ</span>
+            {% endif %}
+          </div>
+          <div class="fw-semibold">
+            {% if field.display_value %}
+              {{ field.display_value }}
+            {% else %}
+              <span class="text-muted">—</span>
+            {% endif %}
+          </div>
+          {% if field.help %}
+          <div class="small text-primary mt-2">Click for details</div>
+          {% endif %}
+        </button>
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+</div>
+{% elif item.product %}
+<div class="card shadow-sm mb-4">
+  <div class="card-body">
+    <h2 class="h6 mb-2">eBay market snapshot</h2>
+    <p class="text-muted small mb-0">
+      No cached snapshot for this product. Fetch eBay snapshots from the batch page, then return here to see market data and scoring.
+    </p>
+  </div>
+</div>
+{% endif %}
+
+{% if item.raw_data %}
+<div class="card shadow-sm">
+  <div class="card-header bg-white">
+    <h2 class="h6 mb-0">Raw manifest data</h2>
+  </div>
+  <div class="card-body">
+    <pre class="bg-light border rounded p-3 small mb-0"><code>{{ raw_data_json }}</code></pre>
+  </div>
+</div>
+{% endif %}
+
+<div class="modal fade" id="metric-help-modal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-lg modal-dialog-scrollable">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h2 class="modal-title h5" id="metric-help-modal-title"></h2>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body">
+        <p class="lead mb-3" id="metric-help-summary"></p>
+        <div class="small" id="metric-help-details"></div>
+        <div class="border-top pt-3 mt-3">
+          <div class="small text-muted fw-semibold mb-2">How to read this</div>
+          <p class="small mb-0" id="metric-help-interpretation"></p>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script src="{% static 'catalog/js/item_detail.js' %}"></script>
+{% endblock %}

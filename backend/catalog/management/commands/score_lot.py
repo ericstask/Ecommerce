@@ -3,9 +3,15 @@ import logging
 from django.core.management.base import BaseCommand, CommandError
 
 from catalog.models import CatalogBatch, Marketplace
+from catalog.presentation import LOT_METRIC_FIELDS, serialize_lot_score_summary
 from catalog.services.lot_scoring import LotScoringService
 
 logger = logging.getLogger(__name__)
+
+LOT_METRIC_DISPLAY_FIELDS = (
+    ("composite_lot_score", "Composite lot score"),
+    *LOT_METRIC_FIELDS,
+)
 
 
 class Command(BaseCommand):
@@ -45,7 +51,7 @@ class Command(BaseCommand):
             raise CommandError(f"CatalogBatch {batch_id} does not exist")
 
         service = LotScoringService()
-        result = service.score_batch_id(
+        result = service.score_and_persist_batch_id(
             batch_id,
             marketplace=marketplace,
             fetch_missing_snapshots=fetch_missing,
@@ -75,6 +81,19 @@ class Command(BaseCommand):
         )
         self.stdout.write(f"Skipped items: {result.get('skipped_items')}")
         self.stdout.write(f"Weighted units: {result.get('total_units')}")
+        if result.get("lot_score_id"):
+            self.stdout.write(f"Saved lot score record: {result['lot_score_id']}")
+
+        lot_metrics = result.get("lot_metrics") or {}
+        if lot_metrics:
+            self.stdout.write("")
+            self.stdout.write("Lot metrics:")
+            for field, label in LOT_METRIC_DISPLAY_FIELDS:
+                value = lot_metrics.get(field)
+                if value is None:
+                    continue
+                self.stdout.write(f"  {label}: {value}")
+
         self.stdout.write("=" * 42)
 
         if show_items:

@@ -7,9 +7,38 @@
 <div class="d-flex align-items-center justify-content-between mb-4">
   <div>
     <h1 class="h3 mb-1">Catalog Batches</h1>
-    <p class="text-muted mb-0">Imported supplier manifests and enrichment progress.</p>
+    <p class="text-muted mb-0">Imported supplier manifests, enrichment progress, and lot verdicts.</p>
   </div>
+  <a href="{% url 'catalog:preferences' %}" class="btn btn-outline-secondary btn-sm">
+    Filter preferences
+  </a>
 </div>
+
+<div class="btn-group btn-group-sm mb-3" role="group" aria-label="Filter by verdict">
+  <a href="?verdict=all"
+     class="btn btn-outline-secondary {% if active_verdict == 'all' or not active_verdict %}active{% endif %}">
+    All <span class="badge text-bg-light">{{ total_batch_count }}</span>
+  </a>
+  <a href="?verdict=passed"
+     class="btn btn-outline-success {% if active_verdict == 'passed' %}active{% endif %}">
+    Passed <span class="badge text-bg-light">{{ verdict_counts.passed|default:0 }}</span>
+  </a>
+  <a href="?verdict=rejected"
+     class="btn btn-outline-danger {% if active_verdict == 'rejected' %}active{% endif %}">
+    Rejected <span class="badge text-bg-light">{{ verdict_counts.rejected|default:0 }}</span>
+  </a>
+  <a href="?verdict=incomplete"
+     class="btn btn-outline-warning {% if active_verdict == 'incomplete' %}active{% endif %}">
+    Incomplete <span class="badge text-bg-light">{{ verdict_counts.incomplete|default:0 }}</span>
+  </a>
+</div>
+
+{% if active_verdict == 'hide_rejected' %}
+<p class="small text-muted">
+  Rejected lots are hidden by your preferences.
+  <a href="?verdict=all">Show all</a>.
+</p>
+{% endif %}
 
 {% if batches %}
 <div class="card shadow-sm">
@@ -23,6 +52,8 @@
           <th scope="col">Imported</th>
           <th scope="col" class="text-end">Items</th>
           <th scope="col" style="min-width: 220px;">Enriched</th>
+          <th scope="col" class="text-end">Lot score</th>
+          <th scope="col">Verdict</th>
         </tr>
       </thead>
       <tbody>
@@ -79,6 +110,19 @@
                 {{ batch.enriched_count }} / {{ batch.item_count }}
               </span>
             </div>
+          </td>
+          <td class="text-end">
+            {% if batch.composite_lot_score is not None %}
+              <span class="fw-semibold">{{ batch.composite_lot_score }}</span>
+            {% else %}
+              <span class="text-muted">&mdash;</span>
+            {% endif %}
+          </td>
+          <td>
+            <span class="badge {{ batch.verdict.badge.css_class }}"
+                  {% if batch.verdict.failures %}title="{% for failure in batch.verdict.failures %}{{ failure.message }} {% endfor %}"{% endif %}>
+              {{ batch.verdict.badge.label }}
+            </span>
           </td>
         </tr>
         {% endfor %}

@@ -14,6 +14,7 @@ from django.urls import reverse
 from django.utils import timezone
 
 from catalog.fetchers.direct_liquidation import DirectLiquidationCatalogFetcher
+from catalog.identifiers import normalize_upc
 from catalog.importers.direct_liquidation import DirectLiquidationImporter
 from catalog.importers.liquidation_com import LiquidationComImporter
 from catalog.importers.utils import clean_value
@@ -21,7 +22,10 @@ from catalog.batch_listing import (
     link_supplier_listing_for_batch,
     resolve_supplier_listing_for_batch,
 )
+from catalog.batch_snapshots import batch_snapshot_status
 from catalog.listing_summary import supplier_listing_summary
+from catalog.lot_score_storage import latest_lot_score_result, persist_lot_score_result
+from catalog.scoring.lot_metrics import compute_lot_metrics, manifest_line_retail_total
 from catalog.lookup.ebay import EbayProvider
 from catalog.lookup.upcitemdb import UPCItemDBProvider
 from catalog.market.ebay_browse import EbayBrowseMarketProvider
@@ -73,6 +77,7 @@ from catalog.market.metrics import (
 )
 from catalog.models import (
     CatalogBatch,
+    CatalogBatchLotScore,
     CatalogItemIdentifier,
     EnrichmentStatus,
     IdentifierType,
@@ -99,6 +104,13 @@ from catalog.scoring.item_score import (
     margin_points_from_cushion,
     opportunity_points,
     score_catalog_item,
+)
+from catalog.market.metrics import (
+    demand_density_boost,
+    fresh_market_boost,
+    market_liquidity_boost,
+    price_retention_boost,
+    shipping_margin_pressure,
 )
 from catalog.services.lot_scoring import LotScoringService
 from catalog.services.enrich_product import ProductEnrichmentService
@@ -166,6 +178,16 @@ class LiquidationComImporterTests(SimpleTestCase):
             self.assertIsNone(identifier_value(item, IdentifierType.UPC))
             self.assertEqual(len(item["identifiers"]), 1)
             self.assertEqual(item["identifiers"][0]["type"], IdentifierType.LPN)
+
+
+class NormalizeUpcTests(SimpleTestCase):
+
+    def test_restores_leading_zero_for_eleven_digit_excel_upc(self):
+        self.assertEqual(normalize_upc(44376296513), "044376296513")
+        self.assertEqual(normalize_upc("44376296513"), "044376296513")
+        self.assertEqual(normalize_upc("012345678905"), "012345678905")
+        self.assertEqual(normalize_upc("0813917020203"), "0813917020203")
+        self.assertEqual(normalize_upc(810083474748), "810083474748")
 
 
 class DirectLiquidationImporterTests(SimpleTestCase):
@@ -655,10 +677,7 @@ class MarketMetricsTests(SimpleTestCase):
             shipping_margin_pressure(Decimal("5"), Decimal("100")),
             Decimal("0.5000"),
         )
-        self.assertEqual(
-            shipping_margin_pressure(None, Decimal("60")),
-            Decimal("0.6000"),
-        )
+        self.assertIsNone(shipping_margin_pressure(None, Decimal("60")))
         self.assertEqual(shipping_margin_pressure(Decimal("15"), Decimal("0")), Decimal("0"))
 
     def test_listing_type_stability(self):
@@ -2412,6 +2431,10 @@ class ItemScoreTests(SimpleTestCase):
             "reference_retail_price": Decimal("100"),
             "lowest_active_price": Decimal("30"),
             "competitor_free_shipping_percent": Decimal("20"),
+            "top_listings_watch_count": None,
+            "total_listings_count": None,
+            "ebay_price_delta_percent": None,
+            "fresh_listing_percent": None,
         }
         defaults.update(overrides)
         return type("Snapshot", (), defaults)()
@@ -2435,6 +2458,10 @@ class ItemScoreTests(SimpleTestCase):
             title_optimization_boost=Decimal("1"),
             visual_trust_gap_boost=Decimal("1"),
             shipping_window_opportunity_boost=Decimal("1"),
+            top_listings_watch_count=100,
+            total_listings_count=30,
+            ebay_price_delta_percent=Decimal("0"),
+            fresh_listing_percent=Decimal("100"),
         )
 
         self.assertEqual(opportunity_points(snapshot), MAX_OPPORTUNITY_POINTS)
@@ -2481,6 +2508,48 @@ class ItemScoreTests(SimpleTestCase):
         )
 
         self.assertLess(fragmented["raw_score"], consolidated["raw_score"])
+
+
+class DlSafeMetricTests(SimpleTestCase):
+
+    def test_shipping_margin_pressure_none_without_weight(self):
+        self.assertIsNone(
+            shipping_margin_pressure(None, Decimal("80")),
+        )
+
+    def test_shipping_margin_pressure_scales_with_weight(self):
+        self.assertEqual(
+            shipping_margin_pressure(Decimal("20"), Decimal("80")),
+            Decimal("1.0000"),
+        )
+        light = shipping_margin_pressure(Decimal("2"), Decimal("80"))
+        self.assertEqual(light, Decimal("0.4000"))
+
+    def test_demand_density_boost(self):
+        self.assertIsNone(demand_density_boost(None, 10))
+        self.assertIsNone(demand_density_boost(10, 0))
+        self.assertEqual(demand_density_boost(50, 10), Decimal("1.0000"))
+        self.assertEqual(demand_density_boost(10, 10), Decimal("0.2000"))
+
+    def test_price_retention_boost(self):
+        self.assertIsNone(price_retention_boost(None))
+        self.assertEqual(price_retention_boost(Decimal("0")), Decimal("1.0000"))
+        self.assertEqual(price_retention_boost(Decimal("-5")), Decimal("1.0000"))
+        self.assertEqual(price_retention_boost(Decimal("80")), Decimal("0"))
+        self.assertEqual(price_retention_boost(Decimal("40")), Decimal("0.5000"))
+
+    def test_market_liquidity_boost(self):
+        self.assertIsNone(market_liquidity_boost(0))
+        self.assertIsNone(market_liquidity_boost(None))
+        self.assertEqual(market_liquidity_boost(3), Decimal("0"))
+        self.assertEqual(market_liquidity_boost(25), Decimal("1.0000"))
+        self.assertEqual(market_liquidity_boost(14), Decimal("0.5000"))
+
+    def test_fresh_market_boost(self):
+        self.assertIsNone(fresh_market_boost(None))
+        self.assertEqual(fresh_market_boost(Decimal("0")), Decimal("0.0000"))
+        self.assertEqual(fresh_market_boost(Decimal("50")), Decimal("0.5000"))
+        self.assertEqual(fresh_market_boost(Decimal("100")), Decimal("1.0000"))
 
 
 class LotScoringServiceTests(TestCase):
@@ -2633,6 +2702,211 @@ class LotScoringServiceTests(TestCase):
         self.assertIn("Scorable items: 2 / 2", output)
 
 
+class LotMetricsTests(TestCase):
+
+    def setUp(self):
+        self.batch = CatalogBatch.objects.create(
+            source_distributor="Direct Liquidation",
+            source_file="/data/manifests/direct_liquidation/888618.xlsx",
+        )
+        self.listing = SupplierListing.objects.create(
+            supplier_key="direct_liquidation",
+            external_id="888618",
+            title="Sample lot",
+            asking_price=Decimal("1000.00"),
+            msrp=Decimal("5000.00"),
+            units=10,
+            last_fetched_at=timezone.now(),
+            raw_data={
+                "statistic": {
+                    "US": {
+                        "bid": {
+                            "total": {
+                                "max": {"price": 800, "qty": 1},
+                            },
+                        },
+                    },
+                },
+            },
+        )
+        self.batch.supplier_listing = self.listing
+        self.batch.save(update_fields=["supplier_listing"])
+
+        self.product_a = Product.objects.create(
+            title="Product A",
+            data_integrity_multiplier=Decimal("1.00"),
+        )
+        self.product_b = Product.objects.create(
+            title="Product B",
+            data_integrity_multiplier=Decimal("0.80"),
+        )
+        self.item_a = RawCatalogItem.objects.create(
+            catalog_batch=self.batch,
+            product=self.product_a,
+            raw_title="Item A",
+            enrichment_status=EnrichmentStatus.MATCHED,
+            quantity=2,
+            raw_data={
+                "Category": "Cameras",
+                "RetailPrice": 100,
+                "Extended RetailPrice": 200,
+            },
+        )
+        self.item_b = RawCatalogItem.objects.create(
+            catalog_batch=self.batch,
+            product=self.product_b,
+            raw_title="Item B",
+            enrichment_status=EnrichmentStatus.MATCHED,
+            quantity=1,
+            raw_data={
+                "Category": "Cameras",
+                "RetailPrice": 50,
+                "Extended RetailPrice": 50,
+            },
+        )
+        self.pending_item = RawCatalogItem.objects.create(
+            catalog_batch=self.batch,
+            raw_title="Pending",
+            enrichment_status=EnrichmentStatus.PENDING,
+            quantity=3,
+            raw_data={"Category": "Accessories", "RetailPrice": 20},
+        )
+
+    def test_manifest_line_retail_total_prefers_extended_retail(self):
+        total = manifest_line_retail_total(self.item_a)
+
+        self.assertEqual(total, Decimal("200"))
+
+    def test_compute_lot_metrics_combines_supplier_manifest_and_item_scores(self):
+        item_results = [
+            {
+                "scorable": True,
+                "quantity": 2,
+                "product_id": self.product_a.id,
+                "adjusted_score": Decimal("80"),
+                "data_integrity_multiplier": Decimal("1.00"),
+                "components": {
+                    "wholesale_cushion_percent": Decimal("20"),
+                    "competition_penalty": Decimal("0.25"),
+                },
+                "snapshot_metrics": {
+                    "lowest_active_price": Decimal("90"),
+                    "liquidation_saturation_penalty": Decimal("0.10"),
+                },
+            },
+            {
+                "scorable": True,
+                "quantity": 1,
+                "product_id": self.product_b.id,
+                "adjusted_score": Decimal("60"),
+                "data_integrity_multiplier": Decimal("0.80"),
+                "components": {
+                    "wholesale_cushion_percent": Decimal("10"),
+                    "competition_penalty": Decimal("0.50"),
+                },
+                "snapshot_metrics": {
+                    "lowest_active_price": Decimal("40"),
+                    "liquidation_saturation_penalty": Decimal("0.30"),
+                },
+            },
+            {
+                "scorable": False,
+                "reason": "ENRICHMENT_PENDING",
+                "catalog_item_id": self.pending_item.id,
+            },
+        ]
+
+        metrics = compute_lot_metrics(
+            catalog_items=list(self.batch.items.order_by("id")),
+            item_results=item_results,
+            supplier_listing=self.listing,
+        )
+
+        self.assertEqual(metrics["manifest_retail_total"], Decimal("310.00"))
+        self.assertEqual(metrics["estimated_ebay_resale_total"], Decimal("220.00"))
+        self.assertEqual(metrics["estimated_gross_profit"], Decimal("-780.00"))
+        self.assertEqual(metrics["asking_price_to_retail_ratio"], Decimal("3.2258"))
+        self.assertEqual(metrics["supplier_msrp_discount_percent"], Decimal("80.00"))
+        self.assertEqual(metrics["highest_offer_gap_percent"], Decimal("20.00"))
+        self.assertEqual(metrics["scorable_unit_coverage_percent"], Decimal("50.00"))
+        self.assertEqual(metrics["scorable_line_coverage_percent"], Decimal("66.67"))
+        self.assertEqual(metrics["weighted_avg_wholesale_cushion_percent"], Decimal("16.67"))
+        self.assertEqual(metrics["weighted_avg_competition_penalty"], Decimal("0.33"))
+        self.assertEqual(metrics["weighted_avg_data_integrity_multiplier"], Decimal("0.93"))
+        self.assertEqual(metrics["unique_product_count"], 2)
+        self.assertEqual(metrics["category_concentration_index"], Decimal("0.5000"))
+        self.assertIsNotNone(metrics["composite_lot_score"])
+
+    def test_market_retail_total_backs_ask_ratio_without_manifest_retail(self):
+        dl_batch = CatalogBatch.objects.create(
+            source_distributor="Direct Liquidation",
+            source_file="dl_no_retail.xlsx",
+        )
+        # DL manifests omit per-line retail.
+        item = RawCatalogItem.objects.create(
+            catalog_batch=dl_batch,
+            product=self.product_a,
+            raw_title="DL Item",
+            enrichment_status=EnrichmentStatus.MATCHED,
+            quantity=2,
+            raw_data={"Category": "Cameras"},
+        )
+        item_results = [
+            {
+                "scorable": True,
+                "quantity": item.quantity,
+                "product_id": self.product_a.id,
+                "adjusted_score": Decimal("80"),
+                "data_integrity_multiplier": Decimal("1.00"),
+                "components": {},
+                "snapshot_metrics": {
+                    "lowest_active_price": Decimal("90"),
+                    "reference_retail_price": Decimal("250"),
+                    "liquidation_saturation_penalty": Decimal("0.10"),
+                },
+            },
+        ]
+
+        metrics = compute_lot_metrics(
+            catalog_items=[item],
+            item_results=item_results,
+            supplier_listing=self.listing,
+        )
+
+        self.assertIsNone(metrics["manifest_retail_total"])
+        self.assertEqual(metrics["market_retail_total"], Decimal("500.00"))
+        # asking_price 1000 / market retail 500 = 2.0
+        self.assertEqual(metrics["asking_price_to_retail_ratio"], Decimal("2.0000"))
+
+    def test_score_batch_includes_lot_metrics(self):
+        ProductMarketSnapshot.objects.create(
+            product=self.product_a,
+            marketplace=Marketplace.EBAY,
+            fetched_at=timezone.now(),
+            competition_concentration_index=Decimal("25"),
+            reference_retail_price=Decimal("100"),
+            lowest_active_price=Decimal("90"),
+            liquidation_saturation_penalty=Decimal("0.10"),
+        )
+        ProductMarketSnapshot.objects.create(
+            product=self.product_b,
+            marketplace=Marketplace.EBAY,
+            fetched_at=timezone.now(),
+            competition_concentration_index=Decimal("25"),
+            reference_retail_price=Decimal("100"),
+            lowest_active_price=Decimal("40"),
+            liquidation_saturation_penalty=Decimal("0.30"),
+        )
+
+        result = LotScoringService().score_batch(self.batch)
+
+        self.assertIn("lot_metrics", result)
+        self.assertEqual(result["supplier_listing_id"], self.listing.id)
+        self.assertIsNotNone(result["lot_metrics"]["manifest_retail_total"])
+        self.assertIsNotNone(result["lot_metrics"]["estimated_ebay_resale_total"])
+        self.assertIsNotNone(result["lot_metrics"]["composite_lot_score"])
+
+
 class ProductEnrichmentServiceTests(TestCase):
 
     def setUp(self):
@@ -2719,7 +2993,7 @@ class ProductEnrichmentServiceTests(TestCase):
         self.assertIsNone(result.product)
         self.assertEqual(Product.objects.count(), 0)
 
-    def test_enrich_item_updates_existing_product_by_upc(self):
+    def test_enrich_item_links_existing_product_without_api_call(self):
         existing = Product.objects.create(
             title="Old Title",
             brand="Old Brand",
@@ -2730,32 +3004,19 @@ class ProductEnrichmentServiceTests(TestCase):
             value="012345678905",
             source="manual",
         )
-        lookup_result = {
-            "success": True,
-            "provider": "upcitemdb",
-            "products": [
-                {
-                    "upc_code": "012345678905",
-                    "title": "Updated Title",
-                    "brand": "Updated Brand",
-                    "model": "Updated Model",
-                    "category": "Tools",
-                }
-            ],
-        }
 
-        with patch.object(self.service, "lookup_by_upc", return_value=lookup_result):
+        with patch.object(self.service, "lookup_by_upc") as mock_lookup:
             result = self.service.enrich_item(self.item)
 
         result.refresh_from_db()
         existing.refresh_from_db()
 
+        mock_lookup.assert_not_called()
         self.assertEqual(Product.objects.count(), 1)
         self.assertEqual(result.product, existing)
-        self.assertEqual(existing.title, "Updated Title")
-        self.assertEqual(existing.brand, "Updated Brand")
-        self.assertEqual(existing.model, "Updated Model")
-        self.assertEqual(existing.category, "Tools")
+        self.assertEqual(existing.title, "Old Title")
+        self.assertEqual(existing.brand, "Old Brand")
+        self.assertEqual(result.enrichment_status, EnrichmentStatus.MATCHED)
 
     def test_lookup_by_upc_returns_first_provider_with_success(self):
         first_provider = MagicMock()
@@ -3426,6 +3687,11 @@ class CatalogBatchDetailViewTests(TestCase):
             identifier_type=IdentifierType.UPC,
             value="810083471860",
         )
+        ProductIdentifier.objects.create(
+            product=self.product,
+            identifier_type=IdentifierType.UPC,
+            value="810083471860",
+        )
 
     def test_batch_detail_shows_summary_and_items(self):
         url = reverse("catalog:batch_detail", args=[self.batch.id])
@@ -3447,6 +3713,75 @@ class CatalogBatchDetailViewTests(TestCase):
         self.assertContains(response, "item-select")
         self.assertContains(response, "Enrich all pending")
         self.assertContains(response, "View JSON")
+        self.assertContains(response, "Lot score")
+        self.assertContains(response, "Score lot")
+        self.assertContains(response, "eBay market data")
+        self.assertContains(response, "Fetch eBay snapshots")
+        self.assertContains(
+            response,
+            reverse("catalog:item_detail", args=[self.batch.id, self.matched_item.id]),
+        )
+        self.assertContains(response, "View details")
+
+    def test_batch_detail_shows_refresh_label_when_snapshots_exist(self):
+        ProductMarketSnapshot.objects.create(
+            product=self.product,
+            marketplace=Marketplace.EBAY,
+            fetched_at=timezone.now(),
+            competition_concentration_index=Decimal("25"),
+            reference_retail_price=Decimal("100"),
+            lowest_active_price=Decimal("30"),
+        )
+
+        response = self.client.get(reverse("catalog:batch_detail", args=[self.batch.id]))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Refresh eBay snapshots")
+        self.assertContains(response, 'id="snapshotted-products-count">1</span>')
+
+    def test_batch_detail_shows_lot_score_empty_state_without_snapshots(self):
+        response = self.client.get(reverse("catalog:batch_detail", args=[self.batch.id]))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Lot score")
+        self.assertContains(response, "No scorable items yet")
+        self.assertContains(response, "score-lot-btn")
+
+    def test_batch_detail_score_button_enabled_with_matched_items(self):
+        ProductMarketSnapshot.objects.create(
+            product=self.product,
+            marketplace=Marketplace.EBAY,
+            fetched_at=timezone.now(),
+            competition_concentration_index=Decimal("25"),
+            reference_retail_price=Decimal("100"),
+            lowest_active_price=Decimal("30"),
+        )
+
+        response = self.client.get(reverse("catalog:batch_detail", args=[self.batch.id]))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'id="score-lot-btn"')
+        self.assertNotContains(response, 'id="score-lot-btn" disabled')
+
+    def test_batch_detail_shows_persisted_lot_score_without_clicking(self):
+        ProductMarketSnapshot.objects.create(
+            product=self.product,
+            marketplace=Marketplace.EBAY,
+            fetched_at=timezone.now(),
+            competition_concentration_index=Decimal("25"),
+            reference_retail_price=Decimal("100"),
+            lowest_active_price=Decimal("30"),
+        )
+        LotScoringService().score_and_persist_batch(self.batch)
+
+        response = self.client.get(reverse("catalog:batch_detail", args=[self.batch.id]))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Composite lot score")
+        self.assertContains(response, "Last scored")
+        self.assertContains(response, "Rescore lot")
+        self.assertContains(response, "Show all metrics")
+        self.assertNotContains(response, "No scorable items yet")
 
     def test_batch_detail_returns_404_for_missing_batch(self):
         response = self.client.get(reverse("catalog:batch_detail", args=[99999]))
@@ -3602,6 +3937,195 @@ class BatchListingResolutionTests(TestCase):
         self.assertContains(response, "$86.32")
 
 
+class BatchScoreViewTests(TestCase):
+
+    def setUp(self):
+        self.batch = CatalogBatch.objects.create(
+            source_distributor="Direct Liquidation",
+            source_file="test.xlsx",
+        )
+        self.product = Product.objects.create(title="Wyze Cam OG")
+        self.matched_item = RawCatalogItem.objects.create(
+            catalog_batch=self.batch,
+            product=self.product,
+            raw_title="Wyze Cam OG",
+            enrichment_status=EnrichmentStatus.MATCHED,
+            quantity=2,
+            raw_data={"RetailPrice": 100, "Extended RetailPrice": 200},
+        )
+        ProductMarketSnapshot.objects.create(
+            product=self.product,
+            marketplace=Marketplace.EBAY,
+            fetched_at=timezone.now(),
+            competition_concentration_index=Decimal("25"),
+            reference_retail_price=Decimal("100"),
+            lowest_active_price=Decimal("30"),
+        )
+
+    def test_batch_score_returns_summary_and_html(self):
+        url = reverse("catalog:batch_score", args=[self.batch.id])
+        response = self.client.post(
+            url,
+            data="{}",
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertIn("results_html", data)
+        self.assertIn("Composite lot score", data["results_html"])
+        self.assertTrue(data["lot_score_summary"]["has_score"])
+        self.assertEqual(data["scorable_items"], 1)
+        self.assertEqual(CatalogBatchLotScore.objects.filter(batch=self.batch).count(), 1)
+
+    @patch.object(LotScoringService, "score_and_persist_batch")
+    def test_batch_score_does_not_fetch_snapshots(self, mock_score_batch):
+        mock_score_batch.return_value = {
+            "scorable_items": 1,
+            "skipped_items": 0,
+            "total_items": 1,
+            "lot_score": Decimal("70"),
+            "lot_metrics": {"composite_lot_score": Decimal("70")},
+            "marketplace": Marketplace.EBAY,
+            "lot_score_id": 99,
+        }
+
+        url = reverse("catalog:batch_score", args=[self.batch.id])
+        self.client.post(url, data="{}", content_type="application/json")
+
+        mock_score_batch.assert_called_once_with(
+            self.batch,
+            marketplace=Marketplace.EBAY,
+            fetch_missing_snapshots=False,
+        )
+
+
+class BatchSnapshotStatusTests(TestCase):
+
+    def setUp(self):
+        self.batch = CatalogBatch.objects.create(
+            source_distributor="Direct Liquidation",
+            source_file="test.xlsx",
+        )
+
+    def test_batch_snapshot_status_without_matched_products(self):
+        status = batch_snapshot_status(self.batch)
+
+        self.assertFalse(status["enabled"])
+        self.assertEqual(status["button_label"], "Fetch eBay snapshots")
+
+    def test_batch_snapshot_status_shows_fetch_when_no_snapshots(self):
+        product = Product.objects.create(title="Product A")
+        ProductIdentifier.objects.create(
+            product=product,
+            identifier_type=IdentifierType.UPC,
+            value="012345678905",
+        )
+        RawCatalogItem.objects.create(
+            catalog_batch=self.batch,
+            product=product,
+            raw_title="Item A",
+            enrichment_status=EnrichmentStatus.MATCHED,
+        )
+
+        status = batch_snapshot_status(self.batch)
+
+        self.assertTrue(status["enabled"])
+        self.assertEqual(status["button_label"], "Fetch eBay snapshots")
+        self.assertFalse(status["refresh"])
+
+    def test_batch_snapshot_status_shows_refresh_when_all_snapshotted(self):
+        product = Product.objects.create(title="Product A")
+        ProductIdentifier.objects.create(
+            product=product,
+            identifier_type=IdentifierType.UPC,
+            value="012345678905",
+        )
+        RawCatalogItem.objects.create(
+            catalog_batch=self.batch,
+            product=product,
+            raw_title="Item A",
+            enrichment_status=EnrichmentStatus.MATCHED,
+        )
+        ProductMarketSnapshot.objects.create(
+            product=product,
+            marketplace=Marketplace.EBAY,
+            fetched_at=timezone.now(),
+        )
+
+        status = batch_snapshot_status(self.batch)
+
+        self.assertEqual(status["button_label"], "Refresh eBay snapshots")
+        self.assertTrue(status["refresh"])
+
+
+class BatchFetchSnapshotsViewTests(TestCase):
+
+    def setUp(self):
+        self.batch = CatalogBatch.objects.create(
+            source_distributor="Direct Liquidation",
+            source_file="test.xlsx",
+        )
+        self.product = Product.objects.create(title="Wyze Cam OG")
+        ProductIdentifier.objects.create(
+            product=self.product,
+            identifier_type=IdentifierType.UPC,
+            value="012345678905",
+        )
+        self.matched_item = RawCatalogItem.objects.create(
+            catalog_batch=self.batch,
+            product=self.product,
+            raw_title="Wyze Cam OG",
+            enrichment_status=EnrichmentStatus.MATCHED,
+        )
+
+    @patch.object(MarketSnapshotService, "fetch_batch_snapshots")
+    def test_batch_fetch_snapshots_returns_updated_status(self, mock_fetch):
+        mock_fetch.return_value = {
+            "fetched": 1,
+            "skipped": 0,
+            "failed": 0,
+            "total_products": 1,
+            "marketplace": Marketplace.EBAY,
+        }
+
+        url = reverse("catalog:batch_fetch_snapshots", args=[self.batch.id])
+        response = self.client.post(url, data="{}", content_type="application/json")
+
+        self.assertEqual(response.status_code, 200)
+        data = response.json()
+        self.assertEqual(data["fetched"], 1)
+        self.assertIn("snapshot_status", data)
+        mock_fetch.assert_called_once_with(
+            self.batch,
+            marketplace=Marketplace.EBAY,
+            refresh=False,
+        )
+
+    @patch.object(MarketSnapshotService, "fetch_batch_snapshots")
+    def test_batch_fetch_snapshots_honors_refresh_flag(self, mock_fetch):
+        mock_fetch.return_value = {
+            "fetched": 1,
+            "skipped": 0,
+            "failed": 0,
+            "total_products": 1,
+            "marketplace": Marketplace.EBAY,
+        }
+
+        url = reverse("catalog:batch_fetch_snapshots", args=[self.batch.id])
+        self.client.post(
+            url,
+            data='{"refresh": true}',
+            content_type="application/json",
+        )
+
+        mock_fetch.assert_called_once_with(
+            self.batch,
+            marketplace=Marketplace.EBAY,
+            refresh=True,
+        )
+
+
 class BatchEnrichViewTests(TestCase):
 
     def setUp(self):
@@ -3705,3 +4229,597 @@ class CatalogItemRawDataViewTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertIsNone(response.json()["raw_data"])
+
+
+class SandboxSnapshotWarningTests(TestCase):
+
+    def setUp(self):
+        self.batch = CatalogBatch.objects.create(
+            source_distributor="Direct Liquidation",
+            source_file="test.xlsx",
+        )
+        self.product = Product.objects.create(title="Wyze Cam OG")
+        ProductIdentifier.objects.create(
+            product=self.product,
+            identifier_type=IdentifierType.UPC,
+            value="012345678905",
+        )
+        RawCatalogItem.objects.create(
+            catalog_batch=self.batch,
+            product=self.product,
+            raw_title="Wyze Cam OG",
+            enrichment_status=EnrichmentStatus.MATCHED,
+        )
+
+    @patch.dict("os.environ", {"EBAY_ENV": "sandbox"}, clear=False)
+    def test_batch_snapshot_status_warns_on_empty_snapshots_in_sandbox(self):
+        ProductMarketSnapshot.objects.create(
+            product=self.product,
+            marketplace=Marketplace.EBAY,
+            fetched_at=timezone.now(),
+            total_listings_count=0,
+        )
+
+        status = batch_snapshot_status(self.batch)
+
+        self.assertEqual(status["empty_snapshots"], 1)
+        self.assertIsNotNone(status["warning"])
+        self.assertEqual(status["warning"]["code"], "SANDBOX_EMPTY_SNAPSHOTS")
+
+    @patch.dict("os.environ", {"EBAY_ENV": "production"}, clear=False)
+    def test_batch_snapshot_status_skips_warning_in_production(self):
+        ProductMarketSnapshot.objects.create(
+            product=self.product,
+            marketplace=Marketplace.EBAY,
+            fetched_at=timezone.now(),
+            total_listings_count=0,
+        )
+
+        status = batch_snapshot_status(self.batch)
+
+        self.assertEqual(status["empty_snapshots"], 1)
+        self.assertIsNone(status["warning"])
+
+    @patch.dict("os.environ", {"EBAY_ENV": "sandbox"}, clear=False)
+    @patch.object(MarketSnapshotService, "snapshot_product")
+    def test_fetch_batch_snapshots_returns_sandbox_warning(self, mock_snapshot):
+        mock_snapshot.return_value = ProductMarketSnapshot(
+            product=self.product,
+            marketplace=Marketplace.EBAY,
+            fetched_at=timezone.now(),
+            total_listings_count=0,
+        )
+
+        results = MarketSnapshotService().fetch_batch_snapshots(self.batch)
+
+        self.assertEqual(results["empty_snapshots"], 1)
+        self.assertEqual(len(results["warnings"]), 1)
+        self.assertEqual(results["warnings"][0]["code"], "SANDBOX_EMPTY_SNAPSHOTS")
+
+    @patch.dict("os.environ", {"EBAY_ENV": "sandbox"}, clear=False)
+    def test_batch_detail_shows_sandbox_warning(self):
+        ProductMarketSnapshot.objects.create(
+            product=self.product,
+            marketplace=Marketplace.EBAY,
+            fetched_at=timezone.now(),
+            total_listings_count=0,
+        )
+
+        url = reverse("catalog:batch_detail", args=[self.batch.id])
+        response = self.client.get(url)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "eBay sandbox often returns zero active listings")
+
+
+class SeedDemoBatchCommandTests(TestCase):
+
+    def test_seed_demo_batch_creates_linked_batch(self):
+        call_command("seed_demo_batch")
+
+        batch = CatalogBatch.objects.get(file_hash="seed_demo_batch_100000")
+        self.assertEqual(batch.supplier_listing.external_id, "100000")
+        self.assertEqual(batch.source_file, "100000.xlsx")
+        self.assertEqual(batch.items.count(), 8)
+        self.assertEqual(
+            batch.items.filter(enrichment_status=EnrichmentStatus.MATCHED).count(),
+            4,
+        )
+        self.assertEqual(ProductMarketSnapshot.objects.count(), 4)
+
+    def test_seed_demo_batch_refuses_duplicate_without_force(self):
+        call_command("seed_demo_batch")
+
+        with self.assertRaises(CommandError):
+            call_command("seed_demo_batch")
+
+    def test_seed_demo_batch_force_recreates_batch(self):
+        call_command("seed_demo_batch")
+        first_id = CatalogBatch.objects.get(file_hash="seed_demo_batch_100000").id
+
+        call_command("seed_demo_batch", force=True)
+        second = CatalogBatch.objects.get(file_hash="seed_demo_batch_100000")
+
+        self.assertNotEqual(first_id, second.id)
+        self.assertEqual(
+            CatalogBatch.objects.filter(file_hash="seed_demo_batch_100000").count(),
+            1,
+        )
+        self.assertEqual(
+            SupplierListing.objects.filter(
+                supplier_key="direct_liquidation",
+                external_id="100000",
+            ).count(),
+            1,
+        )
+
+    def test_seed_demo_batch_does_not_touch_real_listings(self):
+        real_listing = SupplierListing.objects.create(
+            supplier_key="direct_liquidation",
+            external_id="888618",
+            title="Real fetched lot",
+            last_fetched_at=timezone.now(),
+        )
+
+        call_command("seed_demo_batch")
+
+        real_listing.refresh_from_db()
+        self.assertEqual(real_listing.title, "Real fetched lot")
+        self.assertFalse(
+            CatalogBatch.objects.filter(supplier_listing=real_listing).exists(),
+        )
+
+    def test_seed_demo_batch_force_clears_orphan_demo_products(self):
+        orphan = Product.objects.create(title="Orphan demo product")
+        ProductIdentifier.objects.create(
+            product=orphan,
+            identifier_type=IdentifierType.UPC,
+            value="100000000001",
+            source="seed_demo_batch",
+        )
+
+        call_command("seed_demo_batch", force=True)
+
+        # The orphan product (and its identifier) is removed, and reseeding
+        # recreates exactly one product for the demo UPC without duplicates.
+        self.assertFalse(Product.objects.filter(id=orphan.id).exists())
+        self.assertEqual(
+            ProductIdentifier.objects.filter(value="100000000001").count(),
+            1,
+        )
+        self.assertTrue(CatalogBatch.objects.filter(file_hash="seed_demo_batch_100000").exists())
+
+
+class LotMetricHelpTests(TestCase):
+
+    def test_serialize_lot_score_summary_includes_metric_help(self):
+        from catalog.presentation import serialize_lot_score_summary
+
+        summary = serialize_lot_score_summary(
+            {
+                "lot_score": Decimal("72.50"),
+                "scorable_items": 2,
+                "skipped_items": 0,
+                "total_items": 2,
+                "total_units": 5,
+                "marketplace": "ebay",
+                "lot_metrics": {
+                    "composite_lot_score": Decimal("74.00"),
+                    "manifest_retail_total": Decimal("500.00"),
+                },
+            },
+        )
+
+        composite = next(
+            metric for metric in summary["summary_metrics"] if metric["field"] == "composite_lot_score"
+        )
+        manifest = next(
+            metric for metric in summary["metrics"] if metric["field"] == "manifest_retail_total"
+        )
+
+        self.assertEqual(composite["help"]["title"], "Composite lot score")
+        self.assertEqual(manifest["help"]["title"], "Manifest retail total")
+        self.assertIn("json", composite["help"])
+
+    def test_batch_detail_includes_metric_help_modal(self):
+        batch = CatalogBatch.objects.create(
+            source_distributor="Direct Liquidation",
+            source_file="test.xlsx",
+        )
+        url = reverse("catalog:batch_detail", args=[batch.id])
+        response = self.client.get(url)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "metric-help-modal")
+
+
+class CatalogItemDetailViewTests(TestCase):
+
+    def setUp(self):
+        self.batch = CatalogBatch.objects.create(
+            source_distributor="Direct Liquidation",
+            source_file="test.xlsx",
+        )
+        self.product = Product.objects.create(
+            title="Wyze Cam OG",
+            brand="Wyze",
+            data_integrity_multiplier=Decimal("1.00"),
+        )
+        ProductIdentifier.objects.create(
+            product=self.product,
+            identifier_type=IdentifierType.UPC,
+            value="810083471860",
+        )
+        self.item = RawCatalogItem.objects.create(
+            catalog_batch=self.batch,
+            product=self.product,
+            raw_title="Wyze Cam OG",
+            manufacturer="Wyze",
+            quantity=2,
+            supplier_unit_cost=Decimal("8.50"),
+            weight_lbs=Decimal("1.25"),
+            enrichment_status=EnrichmentStatus.MATCHED,
+            raw_data={"RetailPrice": 35.98, "Extended RetailPrice": 71.96},
+        )
+        CatalogItemIdentifier.objects.create(
+            catalog_item=self.item,
+            identifier_type=IdentifierType.UPC,
+            value="810083471860",
+        )
+
+    def test_item_detail_shows_manifest_and_product_info(self):
+        url = reverse("catalog:item_detail", args=[self.batch.id, self.item.id])
+        response = self.client.get(url)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Wyze Cam OG")
+        self.assertContains(response, "Manifest details")
+        self.assertContains(response, "810083471860")
+        self.assertContains(response, "$71.96")
+        self.assertContains(response, reverse("catalog:batch_detail", args=[self.batch.id]))
+
+    def test_item_detail_shows_score_when_snapshot_exists(self):
+        ProductMarketSnapshot.objects.create(
+            product=self.product,
+            marketplace=Marketplace.EBAY,
+            fetched_at=timezone.now(),
+            total_listings_count=12,
+            unique_sellers_count=4,
+            competition_concentration_index=Decimal("25"),
+            reference_retail_price=Decimal("100"),
+            lowest_active_price=Decimal("30"),
+        )
+
+        url = reverse("catalog:item_detail", args=[self.batch.id, self.item.id])
+        response = self.client.get(url)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Adjusted score")
+        self.assertContains(response, "Score breakdown")
+        self.assertContains(response, "Opportunity points")
+        self.assertContains(response, "$60.00")
+        self.assertContains(response, "Active listings")
+        self.assertContains(response, "Click for details")
+        self.assertContains(response, "metric-help-modal")
+
+    def test_item_detail_shows_unscorable_message_for_pending_item(self):
+        pending = RawCatalogItem.objects.create(
+            catalog_batch=self.batch,
+            raw_title="Pending item",
+            enrichment_status=EnrichmentStatus.PENDING,
+        )
+
+        url = reverse("catalog:item_detail", args=[self.batch.id, pending.id])
+        response = self.client.get(url)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Enrich this item before scoring")
+
+    def test_item_detail_returns_404_for_wrong_batch(self):
+        other_batch = CatalogBatch.objects.create(
+            source_distributor="Direct Liquidation",
+            source_file="other.xlsx",
+        )
+        url = reverse("catalog:item_detail", args=[other_batch.id, self.item.id])
+        response = self.client.get(url)
+
+        self.assertEqual(response.status_code, 404)
+
+
+class ItemScoreHelpTests(TestCase):
+
+    def test_serialize_item_score_detail_includes_help(self):
+        from catalog.presentation import serialize_item_score_detail
+
+        detail = serialize_item_score_detail(
+            {
+                "scorable": True,
+                "adjusted_score": Decimal("72.50"),
+                "raw_score": Decimal("75.00"),
+                "data_integrity_multiplier": Decimal("0.97"),
+                "quantity": 2,
+                "marketplace": "ebay",
+                "components": {
+                    "base_score": Decimal("50"),
+                    "opportunity_points": Decimal("20"),
+                    "penalty_points": Decimal("5"),
+                },
+            },
+        )
+
+        adjusted = next(
+            metric for metric in detail["summary_metrics"] if metric["field"] == "adjusted_score"
+        )
+        base = next(
+            component for component in detail["components"] if component["field"] == "base_score"
+        )
+
+        self.assertEqual(adjusted["help"]["title"], "Adjusted score")
+        self.assertEqual(base["help"]["title"], "Base score")
+        self.assertIn("json", adjusted["help"])
+
+
+class LotScorePersistenceTests(TestCase):
+
+    def setUp(self):
+        self.batch = CatalogBatch.objects.create(
+            source_distributor="Direct Liquidation",
+            source_file="test.xlsx",
+        )
+        self.product = Product.objects.create(title="Wyze Cam OG")
+        self.item = RawCatalogItem.objects.create(
+            catalog_batch=self.batch,
+            product=self.product,
+            raw_title="Wyze Cam OG",
+            enrichment_status=EnrichmentStatus.MATCHED,
+            quantity=2,
+            raw_data={"RetailPrice": 100, "Extended RetailPrice": 200},
+        )
+        ProductMarketSnapshot.objects.create(
+            product=self.product,
+            marketplace=Marketplace.EBAY,
+            fetched_at=timezone.now(),
+            competition_concentration_index=Decimal("25"),
+            reference_retail_price=Decimal("100"),
+            lowest_active_price=Decimal("30"),
+        )
+        self.service = LotScoringService()
+
+    def test_score_and_persist_batch_creates_record(self):
+        result = self.service.score_and_persist_batch(self.batch)
+
+        self.assertEqual(CatalogBatchLotScore.objects.count(), 1)
+        record = CatalogBatchLotScore.objects.get()
+        self.assertEqual(record.batch_id, self.batch.id)
+        self.assertIsNotNone(record.lot_score)
+        self.assertIsNotNone(record.composite_lot_score)
+        self.assertEqual(result["lot_score_id"], record.id)
+
+    def test_latest_lot_score_result_returns_most_recent(self):
+        first = self.service.score_and_persist_batch(self.batch)
+        second = self.service.score_and_persist_batch(self.batch)
+
+        latest = latest_lot_score_result(self.batch)
+        self.assertEqual(latest["lot_score_id"], second["lot_score_id"])
+        self.assertNotEqual(latest["lot_score_id"], first["lot_score_id"])
+
+    def test_score_lot_command_persists_result(self):
+        call_command("score_lot", batch_id=self.batch.id)
+
+        self.assertEqual(CatalogBatchLotScore.objects.filter(batch=self.batch).count(), 1)
+
+
+class LotFilterPreferenceModelTests(TestCase):
+
+    def test_load_returns_singleton(self):
+        from catalog.models import LotFilterPreference
+
+        first = LotFilterPreference.load()
+        second = LotFilterPreference.load()
+
+        self.assertEqual(first.pk, 1)
+        self.assertEqual(second.pk, 1)
+        self.assertEqual(LotFilterPreference.objects.count(), 1)
+
+    def test_save_forces_single_row(self):
+        from catalog.models import LotFilterPreference
+
+        LotFilterPreference.load()
+        extra = LotFilterPreference(min_composite_lot_score=Decimal("70"))
+        extra.save()
+
+        self.assertEqual(LotFilterPreference.objects.count(), 1)
+        self.assertEqual(
+            LotFilterPreference.load().min_composite_lot_score,
+            Decimal("70"),
+        )
+
+
+class EvaluateLotMetricsTests(TestCase):
+
+    def _prefs(self, **overrides):
+        from catalog.models import LotFilterPreference
+
+        prefs = LotFilterPreference.load()
+        for key, value in overrides.items():
+            setattr(prefs, key, value)
+        prefs.save()
+        return prefs
+
+    def test_no_rules_status(self):
+        from catalog.preferences import evaluate_lot_metrics
+
+        verdict = evaluate_lot_metrics({"composite_lot_score": "80"}, self._prefs())
+        self.assertEqual(verdict["status"], "no_rules")
+
+    def test_unscored_when_metrics_missing(self):
+        from catalog.preferences import evaluate_lot_metrics
+
+        verdict = evaluate_lot_metrics(None, self._prefs(require_positive_profit=True))
+        self.assertEqual(verdict["status"], "unscored")
+
+    def test_require_positive_profit_rejects_negative(self):
+        from catalog.preferences import evaluate_lot_metrics
+
+        verdict = evaluate_lot_metrics(
+            {"estimated_gross_profit": "-100.00"},
+            self._prefs(require_positive_profit=True),
+        )
+        self.assertEqual(verdict["status"], "rejected")
+        self.assertEqual(len(verdict["failures"]), 1)
+
+    def test_threshold_rejection_and_pass(self):
+        from catalog.preferences import evaluate_lot_metrics
+
+        prefs = self._prefs(min_composite_lot_score=Decimal("70"))
+
+        rejected = evaluate_lot_metrics({"composite_lot_score": "60"}, prefs)
+        passed = evaluate_lot_metrics({"composite_lot_score": "85"}, prefs)
+
+        self.assertEqual(rejected["status"], "rejected")
+        self.assertEqual(passed["status"], "passed")
+
+    def test_missing_metric_marks_incomplete(self):
+        from catalog.preferences import evaluate_lot_metrics
+
+        verdict = evaluate_lot_metrics(
+            {"composite_lot_score": "85"},
+            self._prefs(min_gross_margin_percent=Decimal("20")),
+        )
+        self.assertEqual(verdict["status"], "incomplete")
+        self.assertEqual(len(verdict["unknowns"]), 1)
+
+    def test_max_direction_rule(self):
+        from catalog.preferences import evaluate_lot_metrics
+
+        prefs = self._prefs(max_category_concentration_index=Decimal("0.5"))
+
+        rejected = evaluate_lot_metrics({"category_concentration_index": "0.9"}, prefs)
+        passed = evaluate_lot_metrics({"category_concentration_index": "0.3"}, prefs)
+
+        self.assertEqual(rejected["status"], "rejected")
+        self.assertEqual(passed["status"], "passed")
+
+
+class PresetProfileTests(TestCase):
+
+    def test_apply_preset_conservative_sets_all_fields(self):
+        from catalog.models import LotFilterPreference
+        from catalog.preferences import PRESET_FIELDS, PRESETS, apply_preset
+
+        prefs = LotFilterPreference.load()
+        preset = apply_preset(prefs, "conservative")
+
+        self.assertIsNotNone(preset)
+        prefs.refresh_from_db()
+        for field in PRESET_FIELDS:
+            self.assertEqual(
+                getattr(prefs, field),
+                PRESETS["conservative"]["values"][field],
+            )
+
+    def test_apply_preset_clear_disables_rules(self):
+        from catalog.models import LotFilterPreference
+        from catalog.preferences import apply_preset, evaluate_lot_metrics
+
+        prefs = LotFilterPreference.load()
+        apply_preset(prefs, "conservative")
+        apply_preset(prefs, "clear")
+
+        verdict = evaluate_lot_metrics({"composite_lot_score": "10"}, prefs)
+        self.assertEqual(verdict["status"], "no_rules")
+
+    def test_apply_unknown_preset_returns_none(self):
+        from catalog.models import LotFilterPreference
+        from catalog.preferences import apply_preset
+
+        self.assertIsNone(apply_preset(LotFilterPreference.load(), "nope"))
+
+    def test_view_applies_preset(self):
+        from catalog.models import LotFilterPreference
+
+        response = self.client.post(
+            reverse("catalog:preferences"),
+            {"preset": "aggressive"},
+        )
+        self.assertEqual(response.status_code, 302)
+
+        prefs = LotFilterPreference.load()
+        self.assertEqual(prefs.min_composite_lot_score, Decimal("40"))
+        self.assertFalse(prefs.require_positive_profit)
+
+
+class LotFilterPreferenceViewTests(TestCase):
+
+    def test_get_renders_form(self):
+        response = self.client.get(reverse("catalog:preferences"))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Lot Filter Preferences")
+
+    def test_get_shows_preset_buttons(self):
+        response = self.client.get(reverse("catalog:preferences"))
+        self.assertContains(response, "Preset profiles")
+        self.assertContains(response, "Apply Conservative")
+
+    def test_post_saves_preferences(self):
+        from catalog.models import LotFilterPreference
+
+        response = self.client.post(
+            reverse("catalog:preferences"),
+            {
+                "require_positive_profit": "on",
+                "min_composite_lot_score": "70",
+                "min_gross_margin_percent": "",
+                "min_estimated_gross_profit": "",
+                "min_scorable_unit_coverage_percent": "",
+                "max_asking_price_to_retail_ratio": "",
+                "min_estimated_resale_multiple": "",
+                "max_category_concentration_index": "",
+            },
+        )
+        self.assertEqual(response.status_code, 302)
+
+        prefs = LotFilterPreference.load()
+        self.assertTrue(prefs.require_positive_profit)
+        self.assertEqual(prefs.min_composite_lot_score, Decimal("70"))
+
+
+class BatchListVerdictTests(TestCase):
+
+    def setUp(self):
+        from catalog.models import LotFilterPreference
+
+        self.batch = CatalogBatch.objects.create(
+            source_distributor="Direct Liquidation",
+            source_file="verdict.xlsx",
+        )
+        CatalogBatchLotScore.objects.create(
+            batch=self.batch,
+            marketplace=Marketplace.EBAY,
+            scored_at=timezone.now(),
+            total_items=1,
+            scorable_items=1,
+            skipped_items=0,
+            composite_lot_score=Decimal("80"),
+            lot_metrics={
+                "composite_lot_score": "80",
+                "estimated_gross_profit": "-100.00",
+            },
+            item_results=[],
+        )
+        prefs = LotFilterPreference.load()
+        prefs.require_positive_profit = True
+        prefs.save()
+
+    def test_list_shows_rejected_verdict(self):
+        response = self.client.get(reverse("catalog:batch_list"))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "Rejected")
+
+    def test_filter_by_rejected_includes_batch(self):
+        response = self.client.get(reverse("catalog:batch_list"), {"verdict": "rejected"})
+        self.assertContains(response, f"#{self.batch.id}")
+
+    def test_filter_by_passed_excludes_rejected_batch(self):
+        response = self.client.get(reverse("catalog:batch_list"), {"verdict": "passed"})
+        self.assertNotContains(response, f">#{self.batch.id}<")

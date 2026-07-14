@@ -143,6 +143,113 @@
 </div>
 {% endif %}
 
+<div class="card shadow-sm mb-4 border-primary" id="ebay-snapshots-card">
+  <div class="card-body">
+    <div class="d-flex flex-wrap align-items-start justify-content-between gap-3 mb-2">
+      <div>
+        <h2 class="h5 mb-1">eBay market data</h2>
+        <p class="text-muted small mb-0" id="snapshot-status-summary">{{ snapshot_status.summary }}</p>
+      </div>
+      <button
+        type="button"
+        class="btn btn-primary"
+        id="fetch-snapshots-btn"
+        data-refresh="{{ snapshot_status.refresh|yesno:'true,false' }}"
+        {% if not snapshot_status.enabled %}disabled{% endif %}
+      >
+        <span class="spinner-border spinner-border-sm me-1 d-none" id="fetch-snapshots-spinner" role="status"></span>
+        <span id="fetch-snapshots-label">{{ snapshot_status.button_label }}</span>
+      </button>
+    </div>
+
+    <div class="alert alert-success py-2 d-none" id="snapshot-success-alert"></div>
+    <div class="alert alert-warning py-2 {% if not snapshot_status.warning %}d-none{% endif %}" id="snapshot-warning-alert">
+      {% if snapshot_status.warning %}{{ snapshot_status.warning.message }}{% endif %}
+    </div>
+    <div class="alert alert-danger py-2 d-none" id="snapshot-error-alert"></div>
+
+    {% if snapshot_status.enabled %}
+    <div class="small text-muted">
+      Snapshots cached:
+      <span class="fw-semibold" id="snapshotted-products-count">{{ snapshot_status.snapshotted_products }}</span>
+      /
+      <span id="matched-products-count">{{ snapshot_status.matched_products }}</span>
+      matched products
+    </div>
+    {% endif %}
+  </div>
+</div>
+
+<div class="card shadow-sm mb-4" id="lot-score-card">
+  <div class="card-body">
+    <div class="d-flex flex-wrap align-items-start justify-content-between gap-2 mb-3">
+      <div>
+        <h2 class="h5 mb-1">Lot score</h2>
+        <p class="text-muted small mb-0" id="lot-score-status-summary">
+          {% if lot_score_summary.has_score and lot_score_summary.scored_at %}
+            Last scored {{ lot_score_summary.scored_at|date:"M j, Y g:i A" }}. Uses cached eBay snapshots.
+          {% else %}
+            Uses cached eBay snapshots. Fetch market data first, then score the lot.
+          {% endif %}
+        </p>
+      </div>
+      <div class="d-flex flex-wrap gap-2">
+        <button
+          type="button"
+          class="btn btn-outline-secondary btn-sm {% if not lot_score_summary.has_score or not lot_score_summary.metrics %}d-none{% endif %}"
+          id="toggle-lot-score-details"
+          data-bs-toggle="collapse"
+          data-bs-target="#lot-score-details"
+          aria-expanded="false"
+          aria-controls="lot-score-details"
+        >
+          <span id="toggle-lot-score-details-label">Show all metrics</span>
+        </button>
+        <button
+          type="button"
+          class="btn btn-success"
+          id="score-lot-btn"
+          {% if batch.matched_count == 0 %}disabled{% endif %}
+        >
+          <span class="spinner-border spinner-border-sm me-1 d-none" id="score-lot-spinner" role="status"></span>
+          <span id="score-lot-label">{% if lot_score_summary.has_score %}Rescore lot{% else %}Score lot{% endif %}</span>
+        </button>
+      </div>
+    </div>
+
+    {% if lot_verdict and lot_verdict.status != "no_rules" %}
+    <div class="d-flex align-items-start gap-2 mb-3" id="lot-verdict-banner">
+      <span class="badge {{ lot_verdict.badge.css_class }} mt-1">{{ lot_verdict.badge.label }}</span>
+      <div class="small">
+        {% if lot_verdict.failures %}
+        <div class="fw-semibold text-danger mb-1">Fails buyer filters:</div>
+        <ul class="mb-0 ps-3">
+          {% for failure in lot_verdict.failures %}
+          <li>{{ failure.message }}</li>
+          {% endfor %}
+        </ul>
+        {% elif lot_verdict.unknowns %}
+        <span class="text-muted">
+          Passes available filters, but some metrics are missing:
+          {% for unknown in lot_verdict.unknowns %}{{ unknown.label }}{% if not forloop.last %}, {% endif %}{% endfor %}.
+        </span>
+        {% else %}
+        <span class="text-muted">Meets all active buyer filters.</span>
+        {% endif %}
+        <a href="{% url 'catalog:preferences' %}" class="ms-1">Edit filters</a>
+      </div>
+    </div>
+    {% endif %}
+
+    <div class="alert alert-success py-2 d-none" id="score-success-alert"></div>
+    <div class="alert alert-danger py-2 d-none" id="score-error-alert"></div>
+
+    <div id="lot-score-results">
+      {% include "catalog/lot_score_results.html" with lot_score_summary=lot_score_summary %}
+    </div>
+  </div>
+</div>
+
 <div class="card shadow-sm">
   <div class="card-header bg-white d-flex flex-wrap align-items-center justify-content-between gap-2">
     <h2 class="h6 mb-0">Manifest items</h2>
@@ -194,7 +301,11 @@
       </thead>
       <tbody>
         {% for item in items %}
-        <tr data-item-id="{{ item.id }}">
+        <tr
+          class="clickable-row"
+          data-item-id="{{ item.id }}"
+          data-item-url="{% url 'catalog:item_detail' batch.pk item.id %}"
+        >
           <td class="ps-3 select-column">
             <div class="form-check mb-0 d-flex justify-content-center">
               <input
@@ -212,6 +323,7 @@
             {% if item.manufacturer %}
             <div class="small text-muted">{{ item.manufacturer }}</div>
             {% endif %}
+            <div class="small text-primary mt-1">View details</div>
           </td>
           <td class="font-monospace small">{{ item|item_upc|default:"—" }}</td>
           <td class="text-end">{{ item.quantity }}</td>
@@ -272,6 +384,28 @@
   </div>
 </div>
 
+<div class="modal fade" id="metric-help-modal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-lg modal-dialog-scrollable">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h2 class="modal-title h5" id="metric-help-modal-title"></h2>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body">
+        <p class="lead mb-3" id="metric-help-summary"></p>
+        <div class="small" id="metric-help-details"></div>
+        <div class="border-top pt-3 mt-3">
+          <div class="small text-muted fw-semibold mb-2">How to read this</div>
+          <p class="small mb-0" id="metric-help-interpretation"></p>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div class="modal fade" id="detail-modal" tabindex="-1" aria-hidden="true">
   <div class="modal-dialog modal-lg modal-dialog-scrollable">
     <div class="modal-content">
@@ -294,6 +428,6 @@
 {% endblock %}
 
 {% block extra_js %}
-<script id="batch-enrich-config" type="application/json">{"enrichUrl": "{% url 'catalog:batch_enrich' batch.pk %}", "rawDataUrlTemplate": "{% url 'catalog:item_raw_data' batch.pk 0 %}"}</script>
+<script id="batch-enrich-config" type="application/json">{"enrichUrl": "{% url 'catalog:batch_enrich' batch.pk %}", "scoreUrl": "{% url 'catalog:batch_score' batch.pk %}", "fetchSnapshotsUrl": "{% url 'catalog:batch_fetch_snapshots' batch.pk %}", "rawDataUrlTemplate": "{% url 'catalog:item_raw_data' batch.pk 0 %}"}</script>
 <script src="{% static 'catalog/js/batch_detail.js' %}"></script>
 {% endblock %}
